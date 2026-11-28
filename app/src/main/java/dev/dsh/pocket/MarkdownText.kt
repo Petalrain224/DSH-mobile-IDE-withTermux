@@ -120,15 +120,17 @@ internal fun parseMarkdown(text: String): List<MarkdownBlock> {
             quote.append(line.trimStart().removePrefix(">").trimStart()).append('\n')
             continue
         }
-        bullet.matchEntire(line)?.let {
+        val bulletMatch = bullet.matchEntire(line)
+        if (bulletMatch != null) {
             flushParagraph(); flushQuote(); flushOrdered()
-            bullets.add(it.groupValues[1])
+            bullets.add(bulletMatch.groupValues[1])
             continue
         }
-        ordered.matchEntire(line)?.let {
+        val orderedMatch = ordered.matchEntire(line)
+        if (orderedMatch != null) {
             flushParagraph(); flushQuote(); flushBullets()
-            if (numbered.isEmpty()) orderedStart = it.groupValues[1].toIntOrNull() ?: 1
-            numbered.add(it.groupValues[2])
+            if (numbered.isEmpty()) orderedStart = orderedMatch.groupValues[1].toIntOrNull() ?: 1
+            numbered.add(orderedMatch.groupValues[2])
             continue
         }
         flushQuote(); flushLists()

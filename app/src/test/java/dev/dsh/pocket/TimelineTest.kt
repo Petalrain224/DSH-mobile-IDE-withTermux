@@ -49,7 +49,7 @@ class TimelineTest {
             message("assistant", "done", "assistant-1"),
         ))
 
-        assertEquals(5, timeline.size)
+        assertEquals(6, timeline.size)
         assertTrue(timeline[0] is Timeline.Bubble)
         assertEquals("Inspect the project", (timeline[1] as Timeline.Thinking).text)
         val firstTool = timeline[2] as Timeline.Tool
@@ -57,7 +57,8 @@ class TimelineTest {
         assertEquals("file.txt", firstTool.call.output)
         assertEquals("Now run the program", (timeline[3] as Timeline.Thinking).text)
         assertEquals("b", (timeline[4] as Timeline.Tool).call.callId)
-        assertEquals(listOf("Bubble", "Thinking", "Tool", "Thinking", "Tool"),
+        assertEquals("done", (timeline[5] as Timeline.Bubble).text)
+        assertEquals(listOf("Bubble", "Thinking", "Tool", "Thinking", "Tool", "Bubble"),
             timeline.map { it::class.simpleName })
     }
 

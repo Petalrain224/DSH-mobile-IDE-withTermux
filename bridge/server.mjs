@@ -93,7 +93,7 @@ export function createBridge({ stateDir, token, dshOptions = {} }) {
       const body = method === 'POST' ? await bodyOf(req) : {};
       let result;
       if (method === 'POST' && parts[1] === 'providers' && parts[2] === 'models') result = await listModels(connectionSettings(body));
-      else if (method === 'GET' && parts[1] === 'health') result = { version: '0.6.7', platform: process.platform, arch: process.arch,
+      else if (method === 'GET' && parts[1] === 'health') result = { version: '0.6.8', platform: process.platform, arch: process.arch,
         home: os.homedir(), prefix: process.env.PREFIX || '', node: process.version, python: !!(executable('python3') || executable('python')),
         dsh: chats.dshBin(), dshProfile: 'sdk-minimal', pid: process.pid };
       else if (method === 'POST' && parts[1] === 'attach') result = attachFile(body);
@@ -139,6 +139,9 @@ export function createBridge({ stateDir, token, dshOptions = {} }) {
       else if (method === 'POST' && parts[1] === 'chats' && parts[3] === 'stop') result = chats.stop(parts[2]);
       else if (method === 'POST' && parts[1] === 'chats' && parts[3] === 'resume') result = chats.resume(parts[2]);
       else if (method === 'POST' && parts[1] === 'chats' && parts[3] === 'star') result = chats.star(parts[2], body.starred);
+      else if (method === 'POST' && parts[1] === 'chats' && parts[3] === 'rewind') result = chats.rewind(parts[2], body.messageSeq);
+      else if (method === 'GET' && parts[1] === 'features') result = chats.features.list();
+      else if (method === 'POST' && parts[1] === 'features') result = chats.features.set(body.id, body.enabled);
       else if (method === 'DELETE' && parts[1] === 'chats' && parts[2]) result = chats.remove(parts[2]);
       else throw new ApiError(404, t('接口不存在'));
       send(200, result);

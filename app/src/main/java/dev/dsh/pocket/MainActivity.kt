@@ -277,18 +277,15 @@ private fun ChatPane(state: PocketState, model: PocketModel, onSetup: () -> Unit
     if (state.chat == null) { EmptyPanel(Icons.Outlined.AutoAwesome, tr("今天想做些什么？"), state.selected.path, tr("在此项目新建对话")) { model.newChat() }; return }
     val chat = state.chat
     val messages = chat.objects("messages")
-    val events = chat.objects("events")
     val status = chat.string("status")
     val running = status == "running"
     var input by rememberSaveable(chat.string("id")) { mutableStateOf("") }
     val timeline = remember(chat) { buildTimeline(chat) }
     val lastUser = timeline.lastOrNull { it is Timeline.Bubble && it.role == "user" }?.seq ?: 0
-    // Only the turn that is actually running may spin, and a card belongs to this
-    // run only if it was produced after the newest request. Taking the last card
-    // instead made the previous turn claim to be working from the moment a request
-    // was sent until the new turn produced its first card.
-    val activeWork = if (running) timeline.lastOrNull { it is Timeline.Work && it.seq > lastUser }?.seq else null
+    val lastAssistantIndex = timeline.indexOfLast { it is Timeline.Bubble && it.role == "assistant" }
     val chatId = chat.string("id")
+    var editing by remember(chatId) { mutableStateOf<Timeline.Bubble?>(null) }
+    var editText by remember(chatId) { mutableStateOf("") }
     val context = LocalContext.current
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) model.attach(context, uri)
@@ -339,7 +336,13 @@ private fun ChatPane(state: PocketState, model: PocketModel, onSetup: () -> Unit
                     Text(tr("描述任务，DSH 会在当前项目里工作。"), color = Color(0xFF64748B), modifier = Modifier.padding(top = 10.dp))
                 }
             }
-            items(timeline, key = { it.seq }) { item -> TimelineRow(item, item.seq == activeWork) }
+            itemsIndexed(timeline, key = { _, item -> item.seq }) { index, item ->
+                TimelineRow(item, running = running && index == timeline.lastIndex,
+                    interactionsEnabled = !running,
+                    canRegenerate = index == lastAssistantIndex && !running,
+                    onEdit = { bubble -> editing = bubble; editText = bubble.text },
+                    onRegenerate = { model.regenerate() })
+            }
             if (running) item { Row(verticalAlignment = Alignment.CenterVertically) { CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp); Text(tr("DSH 正在工作…"), modifier = Modifier.padding(start = 10.dp), color = Color(0xFF64748B)) } }
             if (chat.string("error").isNotBlank()) item { Text(chat.string("error"), color = MaterialTheme.colorScheme.error) }
         }
@@ -362,6 +365,20 @@ private fun ChatPane(state: PocketState, model: PocketModel, onSetup: () -> Unit
                 })
             ChatModelControls(state, model, running)
         }
+    }
+    editing?.let { bubble ->
+        AlertDialog(onDismissRequest = { editing = null },
+            title = { Text(tr("修改输入")) },
+            text = { OutlinedTextField(editText, { editText = it }, modifier = Modifier.fillMaxWidth(),
+                minLines = 3, maxLines = 10, label = { Text(tr("消息内容")) }) },
+            confirmButton = {
+                TextButton(enabled = editText.isNotBlank() && !running, onClick = {
+                    val seq = bubble.messageSeq
+                    editing = null
+                    model.editAndResend(seq, editText.trim())
+                }) { Text(tr("保存并重新发送")) }
+            },
+            dismissButton = { TextButton(onClick = { editing = null }) { Text(tr("取消")) } })
     }
 }
 
@@ -495,128 +512,174 @@ private fun WorkspaceDialog(state: PocketState, model: PocketModel, dismiss: () 
 }
 
 @Composable
-private fun EnvironmentPane(state: PocketState, model: PocketModel, grant: () -> Unit, safe: (() -> Unit) -> Unit) {
+private fun EnvironmentCard(
+    title: String,
+    icon: ImageVector,
+    subtitle: String? = null,
+    initiallyExpanded: Boolean = false,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    var expanded by rememberSaveable(title) { mutableStateOf(initiallyExpanded) }
+    Surface(shape = RoundedCornerShape(18.dp), color = Color.White, modifier = Modifier.fillMaxWidth()) {
+        Column {
+            Row(Modifier.fillMaxWidth().clickable { expanded = !expanded }.padding(18.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Icon(icon, null, tint = Blue, modifier = Modifier.size(21.dp))
+                Column(Modifier.padding(start = 12.dp).weight(1f)) {
+                    Text(title, fontWeight = FontWeight.SemiBold)
+                    if (!subtitle.isNullOrBlank()) Text(subtitle, style = MaterialTheme.typography.bodySmall,
+                        color = Color(0xFF64748B), modifier = Modifier.padding(top = 2.dp))
+                }
+                Icon(if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                    if (expanded) tr("收起") else tr("展开"), tint = Color(0xFF94A3B8))
+            }
+            if (expanded) {
+                HorizontalDivider(color = Color(0xFFEFF2F7))
+                Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp), content = content)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ConnectionEnvironmentCard(state: PocketState, model: PocketModel, grant: () -> Unit, safe: (() -> Unit) -> Unit) {
     val context = LocalContext.current
     val result by TermuxConnection.lastResult.collectAsStateWithLifecycle()
-    // Compare against the real constant. A hardcoded "0.2.0" here made the button
-    // read 更新本地服务 forever, even on a current service.
-    val needsUpdate = state.health?.string("version") != BRIDGE_VERSION
+    val permitted by TermuxConnection.allowed.collectAsStateWithLifecycle()
     var onboarding by remember { mutableStateOf(false) }
-    var permission by remember { mutableStateOf(false) }
     // Termux owns its prompt, so its switch cannot be typed for the user; this command
     // is the whole of that instruction. It ends with a reload because the property is
     // only read when Termux loads its settings.
     val permissionCommand = TermuxConnection.setupCommand
-    val permitted by TermuxConnection.allowed.collectAsStateWithLifecycle()
     LaunchedEffect(Unit) { TermuxConnection.refreshPermission(context) }
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp), verticalArrangement = Arrangement.spacedBy(20.dp)) {
-        Text(tr("本地环境"), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
-        Text(tr("DSH 和命令运行在手机上的完整 Termux 中。"), color = Color(0xFF64748B))
-        Surface(shape = RoundedCornerShape(18.dp), color = Color.White) {
-            Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(if (state.connected) tr("● Termux 已连接") else tr("○ 完成首次连接"), fontWeight = FontWeight.SemiBold, color = if (state.connected) Color(0xFF16835F) else Blue)
-                if (!state.connected) {
-                    // Two permissions gate this, and they are different things: Android
-                    // must allow this app to run commands in Termux, and Termux must have
-                    // its own switch on. Showing only one of them is how a first run
-                    // ended up with nothing left to press.
-                    Text(tr("首次连接会安装 Node/Python、写入配置并启动本地服务。三步都要做完。"), style = MaterialTheme.typography.bodyMedium)
-                    // The package source decides whether the first download takes minutes or
-                    // the better part of an hour, and only the user knows where they are. It is
-                    // written into Termux once, so it is a starting choice, not a setting.
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(tr("包源"), style = MaterialTheme.typography.bodySmall, color = Color(0xFF64748B))
-                        FilterChip(selected = state.mirror == "global", onClick = { model.setMirror("global") }, label = { Text(tr("全球")) })
-                        FilterChip(selected = state.mirror == "china", onClick = { model.setMirror("china") }, label = { Text(tr("中国大陆")) })
-                    }
-                    Text(tr("决定首次下载几百 MB 的速度；只需选一次，会写入 Termux 的软件源。"), style = MaterialTheme.typography.bodySmall)
-                    // ① Android must allow this app to run commands in Termux.
-                    if (permitted) {
-                        Text(tr("✓ ① 已允许本应用在 Termux 中运行命令"), style = MaterialTheme.typography.bodySmall, color = Color(0xFF16835F))
-                    } else {
-                        Button(onClick = grant) { Text(tr("① 授予 Termux 权限")) }
-                        Text(tr("系统会弹出授权框，允许即可。"), style = MaterialTheme.typography.bodySmall)
-                    }
-                    // ② Termux's own switch. It cannot be read from here, so a trivial
-                    // command answers the question instead: Termux refuses it by name.
-                    var probeTick by remember { mutableStateOf(0) }
-                    var termuxReady by remember { mutableStateOf<Boolean?>(null) }
-                    LaunchedEffect(permitted, probeTick) {
-                        termuxReady = if (!permitted) null
-                        else runCatching { TermuxConnection.probe(context) }.fold({ true }, { false })
-                    }
-                    when (termuxReady) {
-                        true -> Text(tr("✓ ② Termux 已允许其他应用运行命令"), style = MaterialTheme.typography.bodySmall, color = Color(0xFF16835F))
-                        else -> {
-                            OutlinedButton(onClick = {
-                                (context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
-                                    .setPrimaryClip(ClipData.newPlainText(tr("Termux 配置"), permissionCommand))
-                                safe { TermuxConnection.openApp(context) }
-                            }) { Text(tr("② 允许其他应用在 Termux 中运行命令")) }
-                            Text(permissionCommand, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
-                            Text(tr("在 Termux 里执行上面这行（已复制），然后回来检查。"), style = MaterialTheme.typography.bodySmall)
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                TextButton(onClick = { probeTick++ }) { Text(tr("已执行，检查")) }
-                                TextButton(onClick = { onboarding = true; permission = true }) { Text(tr("看说明")) }
-                            }
-                        }
-                    }
-                    // ③ Everything is in place: one tap does the rest.
-                    Button(enabled = permitted && !state.connecting, onClick = { model.connect(firstRun = true) }) {
-                        Text(tr("③ 一键完成首次连接"))
-                    }
-                }
-                Button(onClick = {
-                    model.connect()
-                }, enabled = !state.connecting) {
-                    if (state.connecting) { CircularProgressIndicator(Modifier.size(16.dp), color = Color.White, strokeWidth = 2.dp); Spacer(Modifier.width(8.dp)) }
-                    Text(if (state.connecting) tr("正在连接…") else if (state.connected && needsUpdate) tr("更新本地服务") else if (state.connected) tr("刷新状态") else tr("启动本地服务"))
-                }
-                if (state.connected && needsUpdate) Text(tr("本地服务版本落后，将自动更新。更新会结束终端连接，保留工作区和对话记录。"), style = MaterialTheme.typography.bodySmall)
-                // Termux names its own requirements precisely. Repeating the one it
-                // actually named, with the command attached, is the difference between an
-                // error message and a next step.
-                if (state.connecting) Text(state.connectionStage + " · " + state.connectionSeconds + tr(" 秒"))
-                state.connectionFailure?.let {
-                    if (!it.contains("allow-external-apps", true) && !it.contains("display over other apps", true) && !it.contains("SYSTEM_ALERT_WINDOW", true))
-                        Text(it, color = MaterialTheme.colorScheme.error,
-                            modifier = Modifier.heightIn(max = 120.dp).verticalScroll(rememberScrollState()))
-                }
-                if (state.connectionLog.isNotBlank()) {
-                    val logScroll = rememberScrollState()
-                    LaunchedEffect(state.connectionLog, logScroll.maxValue) { logScroll.scrollTo(logScroll.maxValue) }
-                    Text(tr("运行环境安装日志（自动刷新）"), fontWeight = FontWeight.SemiBold)
-                    Text(state.connectionLog, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.heightIn(max = 180.dp).verticalScroll(logScroll))
-                }
-                if (!state.connected) TextButton(onClick = { safe { TermuxConnection.openApp(context) } }) { Text(tr("打开 Termux 查看")) }
-                val connectionError = state.connectionFailure.orEmpty()
-                if (connectionError.contains("allow-external-apps", ignoreCase = true)) {
-                    Text(tr("Termux 拒绝了命令：它内部的 allow-external-apps 开关没有打开。"),
-                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                    Text(permissionCommand, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+    EnvironmentCard(
+        title = tr("连接与权限"),
+        icon = Icons.Outlined.Link,
+        subtitle = if (state.connected) tr("Termux 已连接") else tr("完成首次连接"),
+        initiallyExpanded = !state.connected,
+    ) {
+        if (!state.connected) {
+            // Two permissions gate this, and they are different things: Android must
+            // allow this app to run commands in Termux, and Termux must have its own
+            // switch on. Showing only one of them is how a first run ended up with
+            // nothing left to press.
+            Text(tr("首次连接会安装 Node/Python、写入配置并启动本地服务。三步都要做完。"),
+                style = MaterialTheme.typography.bodyMedium)
+            // The package source decides whether the first download takes minutes or
+            // the better part of an hour, and only the user knows where they are. It is
+            // written into Termux once, so it is a starting choice, not a setting.
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(tr("包源"), style = MaterialTheme.typography.bodySmall, color = Color(0xFF64748B))
+                FilterChip(selected = state.mirror == "global", onClick = { model.setMirror("global") }, label = { Text(tr("全球")) })
+                FilterChip(selected = state.mirror == "china", onClick = { model.setMirror("china") }, label = { Text(tr("中国大陆")) })
+            }
+            Text(tr("决定首次下载几百 MB 的速度；只需选一次，会写入 Termux 的软件源。"),
+                style = MaterialTheme.typography.bodySmall)
+            // ① Android must allow this app to run commands in Termux.
+            if (permitted) {
+                Text(tr("✓ ① 已允许本应用在 Termux 中运行命令"), style = MaterialTheme.typography.bodySmall,
+                    color = Color(0xFF16835F))
+            } else {
+                Button(onClick = grant) { Text(tr("① 授予 Termux 权限")) }
+                Text(tr("系统会弹出授权框，允许即可。"), style = MaterialTheme.typography.bodySmall)
+            }
+            // ② Termux's own switch. It cannot be read from here, so a trivial
+            // command answers the question instead: Termux refuses it by name.
+            var probeTick by remember { mutableStateOf(0) }
+            var termuxReady by remember { mutableStateOf<Boolean?>(null) }
+            LaunchedEffect(permitted, probeTick) {
+                termuxReady = if (!permitted) null
+                else runCatching { TermuxConnection.probe(context) }.fold({ true }, { false })
+            }
+            when (termuxReady) {
+                true -> Text(tr("✓ ② Termux 已允许其他应用运行命令"), style = MaterialTheme.typography.bodySmall,
+                    color = Color(0xFF16835F))
+                else -> {
                     OutlinedButton(onClick = {
                         (context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
                             .setPrimaryClip(ClipData.newPlainText(tr("Termux 配置"), permissionCommand))
                         safe { TermuxConnection.openApp(context) }
-                    }) { Text(tr("复制命令并打开 Termux")) }
+                    }) { Text(tr("② 允许其他应用在 Termux 中运行命令")) }
+                    Text(permissionCommand, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+                    Text(tr("在 Termux 里执行上面这行（已复制），然后回来检查。"),
+                        style = MaterialTheme.typography.bodySmall)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(onClick = { probeTick++ }) { Text(tr("已执行，检查")) }
+                        TextButton(onClick = { onboarding = true }) { Text(tr("看说明")) }
+                    }
                 }
-                // Termux refuses background sessions without its own overlay permission,
-                // and that refusal is what a first run sees as "nothing happened".
-                val overlay by TermuxConnection.overlay.collectAsStateWithLifecycle()
-                LaunchedEffect(result) { TermuxConnection.refreshOverlay(context) }
-                if (!overlay || connectionError.contains("display over other apps", true) || connectionError.contains("SYSTEM_ALERT_WINDOW", true)) {
-                    Text(tr("Termux 在后台打开终端窗口时需要「显示在其他应用上层」权限。"),
-                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                    OutlinedButton(onClick = { safe { TermuxConnection.overlaySettings(context) } }) { Text(tr("打开 Termux 权限设置")) }
-                }
-                var details by remember { mutableStateOf(false) }
-                TextButton(onClick = { details = !details }) { Text(tr("运行详情")) }
-                if (details && result.isNotBlank()) Text(result, style = MaterialTheme.typography.bodySmall,
-                    modifier = Modifier.heightIn(max = 160.dp).verticalScroll(rememberScrollState()))
+            }
+            // ③ Everything is in place: one tap does the rest.
+            Button(enabled = permitted && !state.connecting, onClick = { model.connect(firstRun = true) }) {
+                Text(tr("③ 一键完成首次连接"))
             }
         }
-        if (onboarding) AlertDialog(onDismissRequest = { onboarding = false; permission = false },
+        Button(onClick = { model.connect() }, enabled = !state.connecting) {
+            if (state.connecting) {
+                CircularProgressIndicator(Modifier.size(16.dp), color = Color.White, strokeWidth = 2.dp)
+                Spacer(Modifier.width(8.dp))
+            }
+            Text(if (state.connecting) tr("正在连接…")
+                else if (state.connected && state.health?.string("version") != BRIDGE_VERSION) tr("更新本地服务")
+                else if (state.connected) tr("刷新状态") else tr("启动本地服务"))
+        }
+        if (state.connected && state.health?.string("version") != BRIDGE_VERSION) {
+            Text(tr("本地服务版本落后，将自动更新。更新会结束终端连接，保留工作区和对话记录。"),
+                style = MaterialTheme.typography.bodySmall)
+        }
+        // Termux names its own requirements precisely. Repeating the one it
+        // actually named, with the command attached, is the difference between an
+        // error message and a next step.
+        if (state.connecting) Text(state.connectionStage + " · " + state.connectionSeconds + tr(" 秒"))
+        state.connectionFailure?.let {
+            if (!it.contains("allow-external-apps", true) && !it.contains("display over other apps", true) &&
+                !it.contains("SYSTEM_ALERT_WINDOW", true)) {
+                Text(it, color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.heightIn(max = 120.dp).verticalScroll(rememberScrollState()))
+            }
+        }
+        if (state.connectionLog.isNotBlank()) {
+            val logScroll = rememberScrollState()
+            LaunchedEffect(state.connectionLog, logScroll.maxValue) { logScroll.scrollTo(logScroll.maxValue) }
+            Text(tr("运行环境安装日志（自动刷新）"), fontWeight = FontWeight.SemiBold)
+            Text(state.connectionLog, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.heightIn(max = 180.dp).verticalScroll(logScroll))
+        }
+        if (!state.connected) {
+            TextButton(onClick = { safe { TermuxConnection.openApp(context) } }) { Text(tr("打开 Termux 查看")) }
+        }
+        val connectionError = state.connectionFailure.orEmpty()
+        if (connectionError.contains("allow-external-apps", ignoreCase = true)) {
+            Text(tr("Termux 拒绝了命令：它内部的 allow-external-apps 开关没有打开。"),
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            Text(permissionCommand, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+            OutlinedButton(onClick = {
+                (context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
+                    .setPrimaryClip(ClipData.newPlainText(tr("Termux 配置"), permissionCommand))
+                safe { TermuxConnection.openApp(context) }
+            }) { Text(tr("复制命令并打开 Termux")) }
+        }
+        // Termux refuses background sessions without its own overlay permission,
+        // and that refusal is what a first run sees as "nothing happened".
+        val overlay by TermuxConnection.overlay.collectAsStateWithLifecycle()
+        LaunchedEffect(result) { TermuxConnection.refreshOverlay(context) }
+        if (!overlay || connectionError.contains("display over other apps", true) ||
+            connectionError.contains("SYSTEM_ALERT_WINDOW", true)) {
+            Text(tr("Termux 在后台打开终端窗口时需要「显示在其他应用上层」权限。"),
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            OutlinedButton(onClick = { safe { TermuxConnection.overlaySettings(context) } }) {
+                Text(tr("打开 Termux 权限设置"))
+            }
+        }
+        var details by remember { mutableStateOf(false) }
+        TextButton(onClick = { details = !details }) { Text(tr("运行详情")) }
+        if (details && result.isNotBlank()) {
+            Text(result, style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.heightIn(max = 160.dp).verticalScroll(rememberScrollState()))
+        }
+    }
+    if (onboarding) {
+        AlertDialog(onDismissRequest = { onboarding = false },
             title = { Text(tr("首次连接")) },
             text = { Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(tr("Termux 默认不允许其他应用运行命令，需要打开一次这个开关："))
@@ -629,52 +692,88 @@ private fun EnvironmentPane(state: PocketState, model: PocketModel, grant: () ->
                 safe { TermuxConnection.openApp(context) }
             }) { Text(tr("复制命令并打开 Termux")) } },
             dismissButton = { TextButton(enabled = permitted && !state.connecting, onClick = {
-                onboarding = false; permission = false
+                onboarding = false
                 model.connect(firstRun = true)
             }) { Text(tr("已设置，开始连接")) } })
-        Surface(shape = RoundedCornerShape(18.dp), color = Color.White) {
-            Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(tr("DSH 引擎"), fontWeight = FontWeight.SemiBold)
-                Text(if (state.health?.string("dsh").isNullOrBlank()) tr("尚未检测到引擎") else tr("已发现 DSH · SDK 模式"), color = Color(0xFF64748B))
-                var maintenance by remember { mutableStateOf(false) }
-                if (state.health?.string("dsh").isNullOrBlank()) {
-                    Button(onClick = { model.installEngine() }, enabled = state.connected && !state.engineRunning) {
-                        Text(if (state.engineRunning) tr("正在安装…") else tr("安装引擎"))
-                    }
-                    // The installer runs inside Termux, so its own log is streamed back
-                    // here and followed: stage, clock, and the tail scrolling itself.
-                    if (state.engineStage.isNotBlank()) {
-                        // The size is the answer to "is anything happening" during the
-                        // download, which npm keeps silent about.
-                        val progress = listOf(state.engineStage, state.engineSize.takeIf { it.isNotBlank() }?.let { tr("已下载 ") + it },
-                            state.engineSeconds.toString() + tr(" 秒")).filterNotNull().joinToString(" · ")
-                        Text(progress, style = MaterialTheme.typography.bodySmall)
-                    }
-                    if (state.engineLog.isNotBlank()) {
-                        val logScroll = rememberScrollState()
-                        LaunchedEffect(state.engineLog, logScroll.maxValue) { logScroll.scrollTo(logScroll.maxValue) }
-                        Surface(shape = RoundedCornerShape(10.dp), color = Color(0xFF0F172A), modifier = Modifier.fillMaxWidth()) {
-                            Text(state.engineLog, fontFamily = FontFamily.Monospace, color = Color(0xFFE2E8F0),
-                                style = MaterialTheme.typography.bodySmall,
-                                modifier = Modifier.heightIn(max = 200.dp).verticalScroll(logScroll).padding(10.dp))
-                        }
-                    }
-                } else {
-                    TextButton(onClick = { maintenance = !maintenance }) { Text(tr("维护选项")) }
-                    if (maintenance) {
-                        OutlinedButton(onClick = { model.installEngine() }, enabled = state.connected && !state.engineRunning) { Text(tr("更新引擎")) }
-                        TextButton(onClick = { safe { TermuxConnection.openTerminal(context, state.selected?.path ?: TermuxConnection.HOME) } }) { Text(tr("打开原生 Termux 终端")) }
-                    }
+    }
+}
+
+@Composable
+private fun DshEngineEnvironmentCard(state: PocketState, model: PocketModel, safe: (() -> Unit) -> Unit) {
+    val context = LocalContext.current
+    EnvironmentCard(
+        title = tr("DSH 引擎"),
+        icon = Icons.Outlined.Build,
+        subtitle = if (state.health?.string("dsh").isNullOrBlank()) tr("尚未检测到引擎") else tr("已发现 DSH · SDK 模式"),
+    ) {
+        var maintenance by remember { mutableStateOf(false) }
+        if (state.health?.string("dsh").isNullOrBlank()) {
+            Button(onClick = { model.installEngine() }, enabled = state.connected && !state.engineRunning) {
+                Text(if (state.engineRunning) tr("正在安装…") else tr("安装引擎"))
+            }
+            // The installer runs inside Termux, so its own log is streamed back
+            // here and followed: stage, clock, and the tail scrolling itself.
+            if (state.engineStage.isNotBlank()) {
+                // The size is the answer to "is anything happening" during the
+                // download, which npm keeps silent about.
+                val progress = listOf(state.engineStage,
+                    state.engineSize.takeIf { it.isNotBlank() }?.let { tr("已下载 ") + it },
+                    state.engineSeconds.toString() + tr(" 秒")).filterNotNull().joinToString(" · ")
+                Text(progress, style = MaterialTheme.typography.bodySmall)
+            }
+            if (state.engineLog.isNotBlank()) {
+                val logScroll = rememberScrollState()
+                LaunchedEffect(state.engineLog, logScroll.maxValue) { logScroll.scrollTo(logScroll.maxValue) }
+                Surface(shape = RoundedCornerShape(10.dp), color = Color(0xFF0F172A), modifier = Modifier.fillMaxWidth()) {
+                    Text(state.engineLog, fontFamily = FontFamily.Monospace, color = Color(0xFFE2E8F0),
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.heightIn(max = 200.dp).verticalScroll(logScroll).padding(10.dp))
                 }
             }
-        }
-        Surface(shape = RoundedCornerShape(18.dp), color = Color.White) {
-            Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                PhoneControlPane()
-                HorizontalDivider()
-                ApiPresetsPane(state, model)
+        } else {
+            TextButton(onClick = { maintenance = !maintenance }) { Text(tr("维护选项")) }
+            if (maintenance) {
+                OutlinedButton(onClick = { model.installEngine() }, enabled = state.connected && !state.engineRunning) {
+                    Text(tr("更新引擎"))
+                }
+                TextButton(onClick = {
+                    safe { TermuxConnection.openTerminal(context, state.selected?.path ?: TermuxConnection.HOME) }
+                }) { Text(tr("打开原生 Termux 终端")) }
             }
         }
-        Text(tr("DSH Pocket · 独立开发项目，与 DeepSeek 官方应用无隶属关系。"), style = MaterialTheme.typography.labelSmall, color = Color(0xFF94A3B8))
+    }
+}
+
+@Composable
+private fun EnvironmentPane(state: PocketState, model: PocketModel, grant: () -> Unit, safe: (() -> Unit) -> Unit) {
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        Text(tr("本地环境"), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
+        Text(tr("DSH 和命令运行在手机上的完整 Termux 中。下面的卡片可折叠。"), color = Color(0xFF64748B))
+        ConnectionEnvironmentCard(state, model, grant, safe)
+        DshEngineEnvironmentCard(state, model, safe)
+        EnvironmentCard(
+            title = tr("模型、API 与余额"),
+            icon = Icons.Outlined.Insights,
+            subtitle = tr("选择模型、配置供应商，并查看 DeepSeek 官方账户余额"),
+        ) {
+            ApiPresetsPane(state, model)
+        }
+        EnvironmentCard(
+            title = tr("功能与插件"),
+            icon = Icons.Outlined.Extension,
+            subtitle = tr("开关随官方 DSH 引擎安装的功能插件"),
+        ) {
+            FeatureSettingsPane(state, model)
+        }
+        EnvironmentCard(
+            title = tr("手机控制"),
+            icon = Icons.Outlined.PhoneAndroid,
+            subtitle = tr("无障碍与 Shizuku 相关选项"),
+        ) {
+            PhoneControlPane()
+        }
+        Text(tr("DSH Pocket · 独立开发项目，与 DeepSeek 官方应用无隶属关系。"),
+            style = MaterialTheme.typography.labelSmall, color = Color(0xFF94A3B8))
     }
 }

@@ -50,6 +50,11 @@ data class PocketState(
     val terminalId: String? = null, val pendingAttachments: List<Attachment> = emptyList(),
     val presets: List<ApiPreset> = emptyList(), val activePresetId: String = "",
     val discovered: List<String> = emptyList(), val probing: Boolean = false,
+    /** Official DSH capability switches exposed by the bridge. */
+    val features: List<FeatureItem> = emptyList(), val featuresLoading: Boolean = false,
+    val featureSaving: String? = null, val featuresError: String? = null,
+    /** DeepSeek account balance. Only official DeepSeek endpoints are queried. */
+    val balance: DeepSeekBalance? = null, val balanceLoading: Boolean = false, val balanceError: String? = null,
 )
 
 class PocketModel(application: Application) : AndroidViewModel(application) {
@@ -70,8 +75,14 @@ class PocketModel(application: Application) : AndroidViewModel(application) {
     private var browseCall: Job? = null
     private var shortcutsCall: Job? = null
     private var browsingDirectoriesOnly = false
+    private var balancePoll: Job? = null
 
-    init { PhoneControl.load(application); connect(false) }
+    init {
+        PhoneControl.load(application)
+        connect(false)
+        startBalancePolling()
+        refreshBalance(silent = true)
+    }
     /**
      * Ask the configured endpoint which models it serves, so presets can be
      * added from the real list instead of typed by hand.
@@ -111,6 +122,97 @@ class PocketModel(application: Application) : AndroidViewModel(application) {
         mutable.update { it.copy(probing = false) }
     }
     fun clearDiscovered() = mutable.update { it.copy(discovered = emptyList()) }
+
+    private fun featureItems(body: JSONObject): List<FeatureItem> = body.objects("items").map { item ->
+        FeatureItem(item.string("id"), item.string("name"), item.string("description"),
+            item.optBoolean("enabled", false))
+    }
+
+    /** Read the bridge's official-plugin switches when the Environment page opens. */
+    fun loadFeatures() {
+        if (state.value.featuresLoading) return
+        mutable.update { it.copy(featuresLoading = true, featuresError = null) }
+        viewModelScope.launch {
+            try {
+                val body = withContext(Dispatchers.IO) { api.call("features") }
+                mutable.update { it.copy(features = featureItems(body), featuresLoading = false) }
+            } catch (e: CancellationException) {
+                mutable.update { it.copy(featuresLoading = false) }
+                throw e
+            } catch (e: Exception) {
+                mutable.update { it.copy(featuresLoading = false, featuresError = e.message ?: tr("无法读取插件列表")) }
+            }
+        }
+    }
+
+    /** Toggle one official capability. The bridge restarts the engine on the next prompt. */
+    fun setFeature(id: String, enabled: Boolean) {
+        if (state.value.featureSaving != null) return
+        mutable.update { it.copy(featureSaving = id, featuresError = null) }
+        viewModelScope.launch {
+            try {
+                val body = withContext(Dispatchers.IO) {
+                    api.call("features", "POST", JSONObject().put("id", id).put("enabled", enabled))
+                }
+                mutable.update { state ->
+                    // If the list was not loaded before, use the server's authoritative copy.
+                    val next = if (state.features.isEmpty()) featureItems(body) else state.features.map {
+                        if (it.id == id) it.copy(enabled = enabled) else it
+                    }
+                    state.copy(features = next, featureSaving = null)
+                }
+            } catch (e: CancellationException) {
+                mutable.update { it.copy(featureSaving = null) }
+                throw e
+            } catch (e: Exception) {
+                mutable.update { it.copy(featureSaving = null, featuresError = e.message ?: tr("插件设置失败")) }
+            }
+        }
+    }
+
+    /** Runs at most one balance request at a time; a newer request always wins. */
+    private var balanceRevision = 0
+    fun refreshBalance(silent: Boolean = false) {
+        val settings = state.value.settings
+        val revision = ++balanceRevision
+        if (!canQueryBalance(settings)) {
+            mutable.update { it.copy(balance = null, balanceLoading = false, balanceError = null) }
+            return
+        }
+        viewModelScope.launch {
+            mutable.update { current ->
+                if (current.settings == settings) current.copy(balanceLoading = true,
+                    balanceError = if (silent) current.balanceError else null) else current
+            }
+            try {
+                val result = withContext(Dispatchers.IO) { DeepSeekBalanceClient.fetch(settings) }
+                if (revision != balanceRevision) return@launch
+                mutable.update { current ->
+                    if (current.settings == settings) current.copy(balance = result,
+                        balanceLoading = false, balanceError = null) else current
+                }
+            } catch (e: CancellationException) {
+                if (revision == balanceRevision) mutable.update { it.copy(balanceLoading = false) }
+                throw e
+            } catch (e: Exception) {
+                if (revision != balanceRevision) return@launch
+                mutable.update { current ->
+                    if (current.settings == settings) current.copy(balanceLoading = false,
+                        balanceError = if (silent) current.balanceError else e.message ?: tr("余额查询失败")) else current
+                }
+            }
+        }
+    }
+
+    private fun startBalancePolling() {
+        balancePoll?.cancel()
+        balancePoll = viewModelScope.launch {
+            while (true) {
+                delay(60_000)
+                refreshBalance(silent = true)
+            }
+        }
+    }
     fun removeAttachment(name: String) = mutable.update { it.copy(pendingAttachments = it.pendingAttachments.filterNot { file -> file.name == name }) }
     fun clearAttachments() = mutable.update { it.copy(pendingAttachments = emptyList()) }
     /**
@@ -186,6 +288,7 @@ class PocketModel(application: Application) : AndroidViewModel(application) {
                 state.value.presets.map { if (it.id == preset.id) preset else it } else state.value.presets + preset
             secrets.savePresets(preset.id, items)
             mutable.update { it.copy(presets = items, activePresetId = preset.id, settings = preset.settings) }
+            refreshBalance()
             return true
         } catch (e: Exception) { error(e.message ?: tr("保存失败")); return false }
     }
@@ -193,6 +296,7 @@ class PocketModel(application: Application) : AndroidViewModel(application) {
         val preset = state.value.presets.firstOrNull { it.id == id } ?: return
         secrets.savePresets(id, state.value.presets)
         mutable.update { it.copy(activePresetId = id, settings = preset.settings) }
+        refreshBalance()
     }
     fun deletePreset(id: String) {
         val items = state.value.presets.filterNot { it.id == id }
@@ -200,6 +304,7 @@ class PocketModel(application: Application) : AndroidViewModel(application) {
         val active = items.firstOrNull { it.id == state.value.activePresetId } ?: items.first()
         secrets.savePresets(active.id, items)
         mutable.update { it.copy(presets = items, activePresetId = active.id, settings = active.settings) }
+        refreshBalance()
     }
     /** Renames a provider and applies one address, key and protocol to all its models. */
     fun updateProvider(ids: List<String>, label: String, baseUrl: String, apiKey: String, protocol: String): Boolean {
@@ -217,6 +322,7 @@ class PocketModel(application: Application) : AndroidViewModel(application) {
             val active = state.value.activePresetId
             secrets.savePresets(active, items)
             mutable.update { it.copy(presets = items, settings = items.firstOrNull { preset -> preset.id == active }?.settings ?: it.settings) }
+            refreshBalance()
             return true
         } catch (e: Exception) { error(e.message ?: tr("保存失败")); return false }
     }
@@ -229,6 +335,7 @@ class PocketModel(application: Application) : AndroidViewModel(application) {
         val active = items.firstOrNull { it.id == state.value.activePresetId } ?: items.first()
         secrets.savePresets(active.id, items)
         mutable.update { it.copy(presets = items, activePresetId = active.id, settings = active.settings) }
+        refreshBalance()
         return true
     }
 
@@ -564,6 +671,7 @@ class PocketModel(application: Application) : AndroidViewModel(application) {
     }
     override fun onCleared() {
         stopMonitor()
+        balancePoll?.cancel()
         super.onCleared()
     }
     /**
@@ -638,9 +746,9 @@ class PocketModel(application: Application) : AndroidViewModel(application) {
         streamCall = call
         cont.invokeOnCancellation { call.cancel() }
     }
-    fun send(prompt: String) = task {
+    private suspend fun submitPrompt(prompt: String) {
         val state = state.value
-        val chat = state.chat ?: return@task
+        val chat = state.chat ?: return
         val settings = state.settings
         val phone = PhoneControl.grant()
         val files = state.pendingAttachments
@@ -661,10 +769,41 @@ class PocketModel(application: Application) : AndroidViewModel(application) {
                 .put("phone", phone).put("vision", settings.vision)
                 .put("baseUrl", settings.baseUrl).put("allowExecution", true).put("attachments", images))
         }
-        mutable.update { state -> if (accepts(state.chat, value)) state.copy(chat = value) else state }
+        mutable.update { current -> if (accepts(current.chat, value)) current.copy(chat = value) else current }
         // The accessibility service keeps a small overlay in front of whatever app it
         // drives; nothing has to be pulled down to see that DSH is working.
         clearAttachments()
+    }
+
+    fun send(prompt: String) = task { submitPrompt(prompt) }
+
+    /**
+     * The engine has no public history-truncation RPC, so the bridge rewinds the
+     * visible transcript and starts a fresh engine session with a compact replay.
+     * Edit and regenerate both use that path; nothing is silently discarded from
+     * project files.
+     */
+    fun editAndResend(messageSeq: Int, prompt: String) = task {
+        val chat = state.value.chat ?: return@task
+        if (prompt.isBlank()) return@task
+        val value = withContext(Dispatchers.IO) {
+            api.call("chats/${chat.getString("id")}/rewind", "POST",
+                JSONObject().put("messageSeq", messageSeq))
+        }
+        mutable.update { current -> if (accepts(current.chat, value)) current.copy(chat = value) else current }
+        submitPrompt(prompt.trim())
+    }
+
+    fun regenerate() = task {
+        val chat = state.value.chat ?: return@task
+        val lastUser = buildTimeline(chat).lastOrNull { it is Timeline.Bubble && it.role == "user" }
+            as? Timeline.Bubble ?: return@task
+        val value = withContext(Dispatchers.IO) {
+            api.call("chats/${chat.getString("id")}/rewind", "POST",
+                JSONObject().put("messageSeq", lastUser.messageSeq))
+        }
+        mutable.update { current -> if (accepts(current.chat, value)) current.copy(chat = value) else current }
+        submitPrompt(lastUser.text)
     }
     fun stop() = task {
         // Stopping kills the engine, so no turn/end will arrive to retract the notice.

@@ -87,6 +87,7 @@ fun ApiPresetsPane(state: PocketState, model: PocketModel) {
 
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text(tr("模型"), fontWeight = FontWeight.SemiBold)
+        ModelBalanceCard(state, model)
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             groups.forEach { (name, items) ->
                 FilterChip(selected = name == current?.first, onClick = { open = name; adding = null },

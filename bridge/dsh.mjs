@@ -9,6 +9,7 @@ import { t } from './i18n.mjs';
 import { ensureSdkSessionPatch } from '../termux/sdk-session-patch.mjs';
 import { ensureAttachmentPatch } from '../termux/attachment-patch.mjs';
 import { readMetrics } from './metrics.mjs';
+import { DshFeatures } from './features.mjs';
 
 // Matches DSH 0.2.0-rc.2's SDK protocol. Every process has one immutable cwd.
 // The SDK has no approval-response or cancel method; execution consent is
@@ -40,12 +41,14 @@ export class DshSessions {
     this.options = options;
     this.sessions = new Map();
     this.saves = new Map();
+    this.features = new DshFeatures(stateDir);
     const dir = path.join(stateDir, 'chats');
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     for (const name of fs.readdirSync(dir).filter(n => n.endsWith('.json'))) {
       const data = readJson(path.join(dir, name));
       if (!data?.id) continue;
       const item = { ...data, status: 'archived', starred: data.starred === true,
+        engineSessionId: data.engineSessionId || data.id,
         process: null, pending: new Map(), listeners: new Set(), generation: 0, runId: 0, requestId: 0, disposed: false };
       this.sequence(item);
       this.sessions.set(data.id, item);
@@ -86,7 +89,9 @@ export class DshSessions {
   create(workspace) {
     const item = { id: `pocket-${crypto.randomUUID()}`, workspaceId: workspace.id, cwd: workspace.path,
       title: t('新会话'), messages: [], events: [], seq: 0, status: 'ready', revision: 0, createdAt: Date.now(), starred: false,
+      engineSessionId: null,
       pending: new Map(), listeners: new Set(), process: null, generation: 0, runId: 0, requestId: 0, disposed: false };
+    item.engineSessionId = item.id;
     this.sessions.set(item.id, item);
     this.save(item);
     return this.snapshot(item);
@@ -123,6 +128,59 @@ export class DshSessions {
     this.flush(item);
     return this.snapshot(item);
   }
+
+  /**
+   * Move the UI transcript back to just before a user message and give the next
+   * prompt a fresh engine session. DSH's SDK has no history-truncation RPC, so a
+   * compact replay of the kept transcript is prepended to the next engine prompt;
+   * the visible transcript still contains only the real messages. This keeps
+   * edit-and-resend and regenerate useful without pretending the engine can
+   * rewind state it does not expose.
+   */
+  rewind(id, messageSeq) {
+    const item = this.get(id);
+    if (item.status === 'running') throw new ApiError(409, t('请先停止当前任务，再修改对话'));
+    const seq = Number(messageSeq);
+    if (!Number.isSafeInteger(seq) || seq <= 0) throw new ApiError(400, t('无效的消息位置'));
+    const target = (item.messages || []).find(message => message.role === 'user' && message.seq === seq);
+    if (!target) throw new ApiError(404, t('找不到要修改的用户消息'));
+    const keptMessages = (item.messages || []).filter(message => message.seq < seq);
+    const keptEvents = (item.events || []).filter(event => event.seq < seq);
+    item.replayContext = this.replayContext(keptMessages, keptEvents);
+    item.messages = keptMessages;
+    item.events = keptEvents;
+    item.status = 'ready';
+    item.error = undefined;
+    item.receipt = null;
+    item.consumed = false;
+    item.notificationBuffer = [];
+    item.engineSessionId = `pocket-${crypto.randomUUID()}`;
+    this.terminate(item);
+    this.touch(item);
+    this.flush(item);
+    return this.snapshot(item);
+  }
+
+  /** A bounded text summary of completed history for a fresh SDK session. */
+  replayContext(messages, events) {
+    const lines = ['以下是客户端保留的此前对话，仅用于在重新生成前恢复上下文：'];
+    const push = line => {
+      if (!line) return;
+      if (lines.join('\n').length + line.length > 16000) return;
+      lines.push(line);
+    };
+    for (const message of messages) {
+      if (message.role === 'user') push('用户：' + clip(message.text, 4000));
+      else if (message.role === 'assistant') push('DSH：' + clip(message.text, 6000));
+    }
+    for (const event of events) {
+      if (event.type === 'tool/call') {
+        const command = (() => { try { return JSON.parse(event.data?.arguments || '{}').command || ''; } catch { return ''; } })();
+        push('工具调用 ' + (event.data?.name || 'tool') + (command ? '：' + clip(command, 500) : ''));
+      }
+    }
+    return lines.length > 1 ? lines.join('\n') : '';
+  }
   get(id) {
     const item = this.sessions.get(id);
     if (!item) throw new ApiError(404, t('会话不存在'));
@@ -142,8 +200,8 @@ export class DshSessions {
     return value;
   }
   snapshot(item) {
-    const { id, workspaceId, cwd, title, messages, events, seq, status, revision, createdAt, error, starred, metrics } = item;
-    return { id, workspaceId, cwd, title, messages, events, seq, status, revision, createdAt, error, starred: starred === true, metrics };
+    const { id, workspaceId, cwd, title, messages, events, seq, status, revision, createdAt, error, starred, metrics, engineSessionId } = item;
+    return { id, workspaceId, cwd, title, messages, events, seq, status, revision, createdAt, error, starred: starred === true, metrics, engineSessionId };
   }
   list(workspaceId) {
     return [...this.sessions.values()].filter(s => !workspaceId || s.workspaceId === workspaceId)
@@ -245,6 +303,7 @@ export class DshSessions {
     // the app can carry an environment the engine must not inherit.
     env.HOME = path.resolve(this.stateDir, '../../..');
     env.POCKET_API_KEY = item.apiKey;
+    env.DEEPSEEK_API_KEY = item.apiKey;
     if (settings.phone) {
       env.POCKET_RUNTIME = runtime;
       env.POCKET_PHONE_TOKEN = settings.phone.token;
@@ -253,7 +312,9 @@ export class DshSessions {
     }
     const [command, ...args] = this.options.command || [binary, '--profile', 'sdk-minimal'];
     args.push('--patch', writeProviderPatch(this.stateDir, item.id, settings));
+    args.push('--patch', this.features.writePatch());
     item.connectionSignature = connectionSignature(settings);
+    item.featureSignature = this.features.signature();
     const child = spawn(command, args, { cwd: item.cwd, env, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'] });
     // Every handler below is fenced by this generation. A child that is replaced
     // by a later start (or nulled by resume/stop) must not touch session state.
@@ -309,7 +370,7 @@ export class DshSessions {
   }
   notification(item, frame) {
     const params = frame.params;
-    if (!params || params.sessionId !== item.id) return; // Child output must not replace the root answer.
+    if (!params || params.sessionId !== (item.engineSessionId || item.id)) return; // Child output must not replace the root answer.
     if (frame.method === 'session.metrics') {
       const metrics = readMetrics(params);
       if (metrics && metrics.asOfSeq >= (item.metrics?.asOfSeq ?? -1)) { item.metrics = metrics; this.touch(item); }
@@ -376,7 +437,8 @@ export class DshSessions {
     // the chat is idle (the status check above admits only 'ready'), so retiring
     // the old process is invisible: the transcript stays, and the replacement
     // resumes the same engine session.
-    if (item.process && item.connectionSignature !== connectionSignature(settings)) this.terminate(item);
+    if (item.process && (item.connectionSignature !== connectionSignature(settings) ||
+      item.featureSignature !== this.features.signature())) this.terminate(item);
     if (!this.dshBin()) throw new ApiError(409, t('尚未安装 DSH，请先在环境页安装引擎'));
     item.status = 'running';
     item.error = undefined;
@@ -397,15 +459,17 @@ export class DshSessions {
         // Images travel as their own content blocks, which is what the desktop client
         // does when a picture is pasted into the prompt. Anything else is refused here
         // rather than handed to the engine as an unreadable block.
-        const blocks = [{ type: 'text', text: body.prompt }];
+        const enginePrompt = item.replayContext ? item.replayContext + '\n\n---\n用户的新消息：\n' + body.prompt : body.prompt;
+        const blocks = [{ type: 'text', text: enginePrompt }];
         for (const file of Array.isArray(body.attachments) ? body.attachments.slice(0, 4) : []) {
           const mimeType = String(file?.mimeType || '');
           if (typeof file?.data !== 'string' || !/^image\/(png|jpeg|webp|gif)$/.test(mimeType)) continue;
           if (file.data.length > 6 * 1024 * 1024) throw new ApiError(400, t('图片过大，请压缩后再发送'));
           blocks.push({ type: 'image', data: file.data, mimeType });
         }
-        const response = await this.request(item, 'session/prompt', { sessionId: item.id, contentBlocks: blocks });
+        const response = await this.request(item, 'session/prompt', { sessionId: item.engineSessionId || item.id, contentBlocks: blocks });
         if (!live()) return;
+        item.replayContext = '';
         item.receipt = text(response?.messageId, t('DSH 消息回执'));
         const buffered = item.notificationBuffer.splice(0);
         for (const frame of buffered) this.notification(item, frame);

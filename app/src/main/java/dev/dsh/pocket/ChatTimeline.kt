@@ -23,13 +23,16 @@ import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Psychology
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -50,17 +53,21 @@ private val Muted = Color(0xFF64748B)
 private val Faint = Color(0xFF94A3B8)
 
 /**
- * One row of the transcript.
+ * One visible row of the transcript.
  *
- * A whole turn folds into a single row: collapsed it is just "DSH is working",
- * and expanding it reveals one small fold per kind of work (thinking, reading,
- * writing, running), which in turn reveal the individual commands and paths.
- * One card per tool call was what made this transcript unreadable.
+ * Thinking and tool events are intentionally independent rows. A turn used to
+ * collapse into one card containing every thought and every command, which made
+ * a second reasoning block after a command invisible as a new step. The bridge
+ * already assigns a monotonic sequence to each event, so preserving that order
+ * gives the same "thought, command, thought, file write, answer" rhythm as the
+ * official client.
  */
 sealed interface Timeline {
     val seq: Int
-    data class Bubble(override val seq: Int, val role: String, val text: String) : Timeline
-    data class Work(override val seq: Int, val turn: Int, val thinking: String, val calls: List<ToolCall>) : Timeline
+    data class Bubble(override val seq: Int, val messageSeq: Int, val messageId: String,
+                      val role: String, val text: String) : Timeline
+    data class Thinking(override val seq: Int, val turn: Int, val text: String) : Timeline
+    data class Tool(override val seq: Int, val turn: Int, val call: ToolCall) : Timeline
 }
 
 data class ToolCall(val seq: Int, val callId: String, val name: String, val arguments: String,
@@ -73,8 +80,10 @@ private val WRITE_COMMANDS = Regex("^(tee|sed|cp|mv|rm|mkdir|rmdir|touch|chmod|c
 private val GIT_WRITE = Regex("^git\\s+(apply|add|commit|checkout|restore|reset|clean|clone|pull|init)\\b")
 private val GIT_READ = Regex("^git\\s+(diff|status|log|show|branch|remote|blame|ls-files)\\b")
 
+private fun arguments(call: ToolCall): JSONObject? = runCatching { JSONObject(call.arguments) }.getOrNull()
+
 private fun commandOf(call: ToolCall): String {
-    val arguments = runCatching { JSONObject(call.arguments) }.getOrNull() ?: return ""
+    val arguments = arguments(call) ?: return ""
     for (key in listOf("command", "cmd", "script")) {
         val value = arguments.optString(key, "")
         if (value.isNotBlank()) return value
@@ -104,12 +113,28 @@ fun actionOf(call: ToolCall): Action {
 }
 
 private fun pick(call: ToolCall, vararg keys: String): String {
-    val arguments = runCatching { JSONObject(call.arguments) }.getOrNull() ?: return ""
+    val arguments = arguments(call) ?: return ""
     for (key in keys) {
         val value = arguments.optString(key, "")
         if (value.isNotBlank()) return value
     }
     return ""
+}
+
+fun actionLabel(action: Action): String = when (action) {
+    Action.READ -> tr("读取文件")
+    Action.WRITE -> tr("写入文件")
+    Action.RUN -> tr("运行命令")
+    Action.SEARCH -> tr("联网搜索")
+    Action.OTHER -> tr("其它工具")
+}
+
+fun actionIcon(action: Action): ImageVector = when (action) {
+    Action.READ -> Icons.Outlined.Description
+    Action.WRITE -> Icons.Outlined.Edit
+    Action.RUN -> Icons.Outlined.PlayArrow
+    Action.SEARCH -> Icons.Outlined.Search
+    Action.OTHER -> Icons.Outlined.Build
 }
 
 /** One line describing a single call. */
@@ -124,15 +149,18 @@ fun detailOf(call: ToolCall): String {
             val path = pick(call, "path", "file_path", "filePath", "file", "target")
             if (path.isNotBlank()) tr("写入 ") + path else command.ifBlank { call.name }
         }
-        Action.SEARCH -> tr("搜索 ") + pick(call, "pattern", "query", "path", "glob").ifBlank { command.ifBlank { call.name } }
+        Action.SEARCH -> {
+            val query = pick(call, "query", "pattern", "path", "glob")
+            if (query.isNotBlank()) tr("搜索 ") + query else command.ifBlank { call.name }
+        }
         else -> command.ifBlank { call.name + "  " + call.arguments.take(90) }
     }
 }
 
 /**
- * Fold messages and tool events into one ordered transcript. Entries carry a
- * sequence written by the bridge; records from older versions fall back to time.
- * All the work of one turn becomes a single item, placed where that turn began.
+ * Build the transcript in bridge sequence order. Tool results are folded into the
+ * call that produced them; thoughts stay standalone rows so a later thought can
+ * become a new card after any intervening message or tool event.
  */
 fun buildTimeline(chat: JSONObject): List<Timeline> {
     data class Entry(val index: Int, val seq: Int, val time: Long, val message: JSONObject?, val event: JSONObject?)
@@ -142,88 +170,62 @@ fun buildTimeline(chat: JSONObject): List<Timeline> {
     chat.objects("events").forEach { entries.add(Entry(++counter, it.optInt("seq", 0), it.optLong("time"), null, it)) }
     val ordered = if (entries.any { it.seq > 0 }) entries.sortedBy { it.seq } else entries.sortedBy { it.time }
 
-    // First pass: collect each turn's work and remember where that turn started.
-    class Turn(val first: Int) { val calls = ArrayList<ToolCall>(); val thinking = StringBuilder() }
-    val turns = LinkedHashMap<Int, Turn>()
-    // Old bridge records omit the thinking turn. The next numbered event in
-    // the same user interval identifies reasoning emitted before a tool call.
-    val nextTurn = HashMap<Int, Int>()
-    var upcoming: Int? = null
-    for (entry in ordered.asReversed()) {
-        if (entry.message?.string("role") == "user") upcoming = null
-        val data = entry.event?.optJSONObject("data")
-        if (data?.has("turn") == true && !data.isNull("turn")) upcoming = data.optInt("turn")
-        upcoming?.let { nextTurn[entry.index] = it }
-    }
-    val entryTurn = HashMap<Int, Int>()
-    var current = Int.MIN_VALUE
-    var unnumbered = Int.MIN_VALUE
+    val results = HashMap<String, Pair<String, Boolean>>()
     for (entry in ordered) {
-        if (entry.message?.string("role") == "user") current = ++unnumbered
         val event = entry.event ?: continue
-        val data = event.optJSONObject("data") ?: JSONObject()
-        when (event.string("type")) {
-            "tool/call" -> {
-                val turn = data.optInt("turn")
-                current = turn
-                entryTurn[entry.index] = turn
-                turns.getOrPut(turn) { Turn(entry.index) }.calls.add(
-                    ToolCall(entry.index, data.string("callId"), data.string("name", "tool"), data.string("arguments")))
-            }
-            "tool/result" -> {
-                val id = data.string("callId")
-                val turn = turns.entries.lastOrNull { it.value.calls.any { call -> call.callId == id } } ?: continue
-                val index = turn.value.calls.indexOfLast { it.callId == id }
-                if (index >= 0) turn.value.calls[index] = turn.value.calls[index].copy(
-                    output = data.string("text"), error = data.optBoolean("error"))
-            }
-            "assistant/thinking" -> {
-                val text = data.string("text")
-                if (text.isNotBlank()) {
-                    val turn = if (data.has("turn") && !data.isNull("turn")) data.optInt("turn")
-                        else nextTurn[entry.index] ?: current
-                    current = turn
-                    entryTurn[entry.index] = turn
-                    val work = turns.getOrPut(turn) { Turn(entry.index) }
-                    if (work.thinking.isNotEmpty()) work.thinking.append('\n')
-                    work.thinking.append(text)
-                }
-            }
-        }
+        if (event.string("type") != "tool/result") continue
+        val data = event.optJSONObject("data") ?: continue
+        val id = data.string("callId")
+        if (id.isNotBlank()) results[id] = data.string("text") to data.optBoolean("error")
     }
 
-    // Second pass: emit one work row per turn, at the turn's first position.
-    val emitted = HashSet<Int>()
-    val result = ArrayList<Timeline>()
-    var identity = 0
+    val timeline = ArrayList<Timeline>()
+    var row = 0
     for (entry in ordered) {
         val message = entry.message
         if (message != null) {
-            result.add(Timeline.Bubble(++identity, message.string("role"), message.string("text")))
+            val role = message.string("role")
+            if (role == "user" || role == "assistant") {
+                timeline.add(Timeline.Bubble(++row, message.optInt("seq", 0), message.string("id"),
+                    role, message.string("text")))
+            }
             continue
         }
         val event = entry.event ?: continue
-        val type = event.string("type")
-        if (type != "tool/call" && type != "assistant/thinking") continue
-        val turn = entryTurn[entry.index] ?: continue
-        val work = turns[turn] ?: continue
-        if (!emitted.add(turn)) continue
-        if (work.calls.isEmpty() && work.thinking.isEmpty()) continue
-        result.add(Timeline.Work(++identity, turn, work.thinking.toString(), work.calls.toList()))
+        val data = event.optJSONObject("data") ?: JSONObject()
+        when (event.string("type")) {
+            "assistant/thinking" -> {
+                val text = data.string("text")
+                if (text.isNotBlank()) timeline.add(Timeline.Thinking(++row, data.optInt("turn"), text))
+            }
+            "tool/call" -> {
+                val callId = data.string("callId")
+                val result = results[callId]
+                val call = ToolCall(++row, callId, data.string("name", "tool"), data.string("arguments"),
+                    output = result?.first.orEmpty(), error = result?.second == true)
+                timeline.add(Timeline.Tool(row, data.optInt("turn"), call))
+            }
+        }
     }
-    return result
+    return timeline
 }
 
 @Composable
-fun TimelineRow(item: Timeline, running: Boolean) {
+fun TimelineRow(item: Timeline, running: Boolean, interactionsEnabled: Boolean = true,
+                canRegenerate: Boolean = false,
+                onEdit: (Timeline.Bubble) -> Unit = {}, onRegenerate: (Timeline.Bubble) -> Unit = {}) {
     when (item) {
-        is Timeline.Bubble -> BubbleRow(item)
-        is Timeline.Work -> WorkCard(item, running)
+        is Timeline.Bubble -> BubbleRow(item, interactionsEnabled,
+            canRegenerate = canRegenerate,
+            onEdit = { onEdit(item) }, onRegenerate = { onRegenerate(item) })
+        is Timeline.Thinking -> ThinkingCard(item, running)
+        is Timeline.Tool -> ToolCard(item, running)
     }
 }
 
 @Composable
-private fun BubbleRow(item: Timeline.Bubble) {
+private fun BubbleRow(item: Timeline.Bubble, interactionsEnabled: Boolean, canRegenerate: Boolean,
+                      onEdit: () -> Unit, onRegenerate: () -> Unit) {
     val user = item.role == "user"
     Row(Modifier.fillMaxWidth(), horizontalArrangement = if (user) Arrangement.End else Arrangement.Start) {
         Surface(color = if (user) Color(0xFFE8EFFF) else Color.White, shape = RoundedCornerShape(18.dp),
@@ -231,73 +233,89 @@ private fun BubbleRow(item: Timeline.Bubble) {
             Column(Modifier.padding(18.dp)) {
                 Text(if (user) tr("你") else "DSH", style = MaterialTheme.typography.labelMedium,
                     color = if (user) Accent else Muted, modifier = Modifier.padding(bottom = 8.dp))
-                SelectionContainer { Text(item.text, style = MaterialTheme.typography.bodyLarge) }
-            }
-        }
-    }
-}
-
-/** The one big fold: collapsed it is a single "DSH is working" row. */
-/** A turn says whether it is still running or has finished. */
-private fun workTitle(running: Boolean): String = if (running) tr("DSH 正在工作") else tr("DSH 运行完毕")
-
-@Composable
-private fun WorkCard(work: Timeline.Work, running: Boolean) {
-    var open by remember(work.seq) { mutableStateOf(false) }
-    val count = work.calls.size + (if (work.thinking.isNotEmpty()) 1 else 0)
-    Fold(open = open, onToggle = { open = !open }, icon = Icons.Outlined.Build,
-        title = workTitle(running), note = count.toString() + tr(" 项"), strong = true, busy = running) {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (work.thinking.isNotEmpty()) {
-                SubFold(keyText = "think", seq = work.seq, icon = Icons.Outlined.Psychology,
-                    title = tr("思考"), count = 1) {
-                    SelectionContainer {
-                        Text(work.thinking.toString(), style = MaterialTheme.typography.bodySmall, color = Color(0xFF475569))
+                MarkdownText(item.text, style = MaterialTheme.typography.bodyLarge)
+                if (interactionsEnabled && (user || canRegenerate)) {
+                    Row(Modifier.padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                        if (user) TextButton(onClick = onEdit, contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp, vertical = 0.dp)) {
+                            Icon(Icons.Outlined.Edit, null, modifier = Modifier.size(15.dp))
+                            Text(tr("编辑并重新发送"), style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(start = 4.dp))
+                        }
+                        if (canRegenerate) TextButton(onClick = onRegenerate,
+                            contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp, vertical = 0.dp)) {
+                            Icon(Icons.Outlined.Refresh, null, modifier = Modifier.size(15.dp))
+                            Text(tr("重新生成"), style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(start = 4.dp))
+                        }
                     }
                 }
             }
-            WorkGroup(work, Action.READ, Icons.Outlined.Description, tr("读取文件"))
-            WorkGroup(work, Action.WRITE, Icons.Outlined.Edit, tr("写入文件"))
-            WorkGroup(work, Action.RUN, Icons.Outlined.PlayArrow, tr("运行命令"))
-            WorkGroup(work, Action.SEARCH, Icons.Outlined.Search, tr("搜索"))
-            WorkGroup(work, Action.OTHER, Icons.Outlined.Build, tr("其它工具"))
         }
     }
 }
 
 @Composable
-private fun WorkGroup(work: Timeline.Work, action: Action, icon: ImageVector, label: String) {
-    val calls = work.calls.filter { actionOf(it) == action }
-    if (calls.isEmpty()) return
-    SubFold(keyText = label, seq = work.seq, icon = icon, title = label, count = calls.size) {
-        ToolCalls(calls)
+private fun ThinkingCard(item: Timeline.Thinking, running: Boolean) {
+    var open by remember(item.seq) { mutableStateOf(false) }
+    Fold(open = open, onToggle = { open = !open }, icon = Icons.Outlined.Psychology,
+        title = tr("思考"), subtitle = item.text.lineSequence().firstOrNull().orEmpty(),
+        note = "", busy = running) {
+        MarkdownText(item.text, style = MaterialTheme.typography.bodySmall.copy(color = Color(0xFF475569)))
     }
 }
 
 @Composable
-private fun SubFold(keyText: String, seq: Int, icon: ImageVector, title: String, count: Int,
-                    body: @Composable () -> Unit) {
-    var open by remember(keyText, seq) { mutableStateOf(false) }
-    Column {
-        Fold(open = open, onToggle = { open = !open }, icon = icon, title = title,
-            note = count.toString(), strong = false, busy = false)
-        if (open) Box(Modifier.padding(start = 14.dp, top = 6.dp, bottom = 4.dp)) { body() }
+private fun ToolCard(item: Timeline.Tool, running: Boolean) {
+    var open by remember(item.seq) { mutableStateOf(false) }
+    val action = actionOf(item.call)
+    Fold(open = open, onToggle = { open = !open }, icon = actionIcon(action),
+        title = actionLabel(action), subtitle = detailOf(item.call), note = "",
+        busy = running && item.call.output.isBlank()) {
+        val command = commandOf(item.call).ifBlank { item.call.arguments }
+        if (command.isNotBlank()) {
+            Text(tr("输入"), style = MaterialTheme.typography.labelSmall, color = Muted)
+            CodeBody(command)
+        }
+        if (item.call.output.isNotBlank()) {
+            Text(tr("输出"), style = MaterialTheme.typography.labelSmall, color = Muted,
+                modifier = Modifier.padding(top = 8.dp))
+            CodeBody(item.call.output, error = item.call.error)
+        } else if (running) {
+            Text(tr("等待输出…"), style = MaterialTheme.typography.bodySmall, color = Muted)
+        }
     }
 }
 
 @Composable
-private fun Fold(open: Boolean, onToggle: () -> Unit, icon: ImageVector, title: String, note: String,
-                 strong: Boolean, busy: Boolean, body: @Composable () -> Unit = {}) {
-    Surface(color = if (strong) Color.White else Color(0xFFF8FAFC), shape = RoundedCornerShape(14.dp),
+private fun CodeBody(text: String, error: Boolean = false) {
+    Surface(color = if (error) Color(0xFF2A1215) else Color(0xFF0F172A), shape = RoundedCornerShape(8.dp),
+        modifier = Modifier.fillMaxWidth().padding(top = 4.dp)) {
+        SelectionContainer {
+            Text(text, color = if (error) Color(0xFFFECACA) else Color(0xFFE2E8F0),
+                fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.heightIn(max = 280.dp).verticalScroll(rememberScrollState()).padding(10.dp))
+        }
+    }
+}
+
+/**
+ * One card and its body. The body is a child of the Surface, not a sibling placed
+ * underneath it: the old nested fold drew expanded command output outside the
+ * rounded frame. Every tool/thought row uses this same component.
+ */
+@Composable
+private fun Fold(open: Boolean, onToggle: () -> Unit, icon: ImageVector, title: String,
+                 subtitle: String, note: String, busy: Boolean, body: @Composable () -> Unit) {
+    Surface(color = Color.White, shape = RoundedCornerShape(14.dp),
         border = BorderStroke(1.dp, Color(0xFFE5EAF1)), modifier = Modifier.fillMaxWidth().widthIn(max = 740.dp)) {
         Column {
             Row(Modifier.fillMaxWidth().clickable(onClick = onToggle).padding(horizontal = 14.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically) {
-                Icon(icon, null, tint = if (strong) Muted else Faint, modifier = Modifier.size(18.dp))
-                Text(title, modifier = Modifier.padding(start = 10.dp).weight(1f),
-                    style = if (strong) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodySmall,
-                    fontWeight = if (strong) FontWeight.Medium else FontWeight.Normal,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Icon(icon, null, tint = Muted, modifier = Modifier.size(18.dp))
+                Column(Modifier.padding(start = 10.dp).weight(1f)) {
+                    Text(title, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (subtitle.isNotBlank()) Text(subtitle, style = MaterialTheme.typography.labelSmall,
+                        color = Faint, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
                 if (busy) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
                 if (note.isNotBlank()) Text(note, style = MaterialTheme.typography.labelSmall,
                     color = Faint, modifier = Modifier.padding(start = 8.dp, end = 8.dp))
@@ -306,32 +324,7 @@ private fun Fold(open: Boolean, onToggle: () -> Unit, icon: ImageVector, title: 
             }
             if (open) {
                 HorizontalDivider(color = Color(0xFFEFF2F7))
-                Box(Modifier.padding(14.dp)) { body() }
-            }
-        }
-    }
-}
-
-@Composable
-private fun ToolCalls(calls: List<ToolCall>) {
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        calls.forEach { call -> ToolCallRow(call) }
-    }
-}
-
-@Composable
-private fun ToolCallRow(call: ToolCall) {
-    var open by remember(call.seq) { mutableStateOf(false) }
-    Column(Modifier.fillMaxWidth().clickable(enabled = call.output.isNotBlank()) { open = !open }) {
-        Text(detailOf(call), style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace,
-            color = if (call.error) MaterialTheme.colorScheme.error else Color(0xFF334155),
-            maxLines = if (open) 3 else 1, overflow = TextOverflow.Ellipsis)
-        if (open && call.output.isNotBlank()) Surface(color = Color(0xFF0F172A), shape = RoundedCornerShape(8.dp),
-            modifier = Modifier.fillMaxWidth().padding(top = 6.dp).heightIn(max = 220.dp)) {
-            SelectionContainer {
-                Text(call.output, color = Color(0xFFE2E8F0), fontFamily = FontFamily.Monospace,
-                    style = MaterialTheme.typography.bodySmall,
-                    modifier = Modifier.padding(10.dp).verticalScroll(rememberScrollState()))
+                Box(Modifier.fillMaxWidth().padding(14.dp)) { body() }
             }
         }
     }

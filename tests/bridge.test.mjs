@@ -514,3 +514,68 @@ test('storage shortcuts use the object envelope consumed by Android and path che
   assert.equal(checked.body.writable, true);
   assert.deepEqual(fs.readdirSync(projects[0]), before);
 });
+
+test('rewind truncates a user turn and the next prompt replays retained history in a fresh engine session', async t => {
+  const { request, projects, bridge } = await setup(t);
+  const workspace = (await request('workspaces', { method: 'POST', body: { path: projects[0] } })).body;
+  const chat = (await request('chats', { method: 'POST', body: { workspaceId: workspace.id } })).body;
+  const prompt = text => request(`chats/${chat.id}/prompt`, { method: 'POST',
+    body: { prompt: text, model: 'test', allowExecution: true } });
+
+  await prompt('first');
+  await waitChat(request, chat.id, value => value.status === 'ready');
+  await prompt('second');
+  const before = await waitChat(request, chat.id, value => value.status === 'ready');
+  const item = bridge.chats.get(chat.id);
+  const secondUser = item.messages.find(message => message.role === 'user' && message.text === 'second');
+  assert.ok(secondUser, 'the second user message is present');
+  const oldEngineSessionId = item.engineSessionId;
+  assert.equal(before.messages.length, 4);
+
+  const rewound = await request(`chats/${chat.id}/rewind`, { method: 'POST', body: { messageSeq: secondUser.seq } });
+  assert.equal(rewound.status, 200);
+  assert.equal(rewound.body.messages.length, 2, 'the rewind target and everything after it is gone');
+  assert.deepEqual(rewound.body.messages.map(message => message.text), [
+    'first', `cwd=${chat.cwd}; first`,
+  ]);
+  assert.ok(rewound.body.events.every(event => event.seq < secondUser.seq));
+  assert.notEqual(rewound.body.engineSessionId, oldEngineSessionId);
+  assert.equal(item.replayContext.includes('用户：first'), true);
+
+  await prompt('edited');
+  const complete = await waitChat(request, chat.id, value => value.status === 'ready');
+  assert.equal(complete.messages.length, 4);
+  assert.equal(complete.messages[2].text, 'edited');
+  assert.match(complete.messages[3].text, /以下是客户端保留的此前对话/);
+  assert.match(complete.messages[3].text, /用户：first/);
+  assert.match(complete.messages[3].text, /DSH：cwd=.*first/);
+  assert.match(complete.messages[3].text, /用户的新消息：\nedited$/);
+  assert.equal(item.replayContext, '', 'replay context is consumed by one prompt only');
+});
+
+test('rewind rejects a running chat and does not alter its transcript', async t => {
+  const { request, projects, bridge } = await setup(t);
+  const workspace = (await request('workspaces', { method: 'POST', body: { path: projects[0] } })).body;
+  const chat = (await request('chats', { method: 'POST', body: { workspaceId: workspace.id } })).body;
+  await request(`chats/${chat.id}/prompt`, { method: 'POST',
+    body: { prompt: 'wait', model: 'test', allowExecution: true } });
+  const item = bridge.chats.get(chat.id);
+  const userSeq = item.messages.find(message => message.role === 'user').seq;
+  const before = JSON.stringify({ messages: item.messages, events: item.events, engineSessionId: item.engineSessionId });
+  const response = await request(`chats/${chat.id}/rewind`, { method: 'POST', body: { messageSeq: userSeq } });
+  assert.equal(response.status, 409);
+  assert.equal(JSON.stringify({ messages: item.messages, events: item.events, engineSessionId: item.engineSessionId }), before);
+  await request(`chats/${chat.id}/stop`, { method: 'POST', body: {} });
+});
+
+test('official feature switches are available over the local API', async t => {
+  const { request } = await setup(t);
+  const initial = await request('features');
+  assert.equal(initial.status, 200);
+  assert.equal(initial.body.items.length, 4);
+  assert.ok(initial.body.items.every(feature => feature.enabled === false));
+  const toggled = await request('features', { method: 'POST', body: { id: 'web', enabled: true } });
+  assert.equal(toggled.status, 200);
+  assert.equal(toggled.body.items.find(feature => feature.id === 'web').enabled, true);
+  assert.equal((await request(`features`, { method: 'POST', body: { id: 'unknown', enabled: true } })).status, 404);
+});

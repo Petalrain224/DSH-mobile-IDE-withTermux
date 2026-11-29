@@ -35,18 +35,32 @@ jobs:
           packages: platform-tools
       - name: Install Android SDK packages
         run: sdkmanager --install "platforms;android-35" "build-tools;35.0.0"
-      - name: Create debug signing key
+      - name: Decode release signing keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
         run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "KEYSTORE_BASE64 is not configured" >&2
+            exit 1
+          fi
           mkdir -p .cache
-          keytool -genkeypair -v \
-            -keystore .cache/debug.keystore \
-            -storepass android -alias androiddebugkey -keypass android \
-            -keyalg RSA -keysize 2048 -validity 10000 \
-            -dname "CN=Android Debug,O=Android,C=US"
-      - name: Build and run unit tests
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > .cache/release.keystore
+          test -s .cache/release.keystore
+      - name: Build signed release and run unit tests
+        env:
+          DSH_KEYSTORE_FILE: .cache/release.keystore
+          DSH_KEYSTORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          DSH_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          DSH_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           chmod +x ./gradlew
-          ./gradlew --no-daemon :app:assembleDebug :app:testDebugUnitTest
+          ./gradlew --no-daemon :app:assembleRelease :app:testDebugUnitTest
+      - name: Upload signed APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsh-pocket-signed
+          path: app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
       - name: Upload test reports on failure
         if: failure()
         uses: actions/upload-artifact@v4

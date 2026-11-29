@@ -19,12 +19,26 @@ android {
     }
     buildFeatures { compose = true; buildConfig = true; aidl = true }
     signingConfigs.getByName("debug") { storeFile = rootProject.file(".cache/debug.keystore") }
+    val releaseStoreFile = System.getenv("DSH_KEYSTORE_FILE")
+    val releaseStorePassword = System.getenv("DSH_KEYSTORE_PASSWORD")
+    val releaseKeyAlias = System.getenv("DSH_KEY_ALIAS")
+    val releaseKeyPassword = System.getenv("DSH_KEY_PASSWORD")
+    val hasReleaseSigning = listOf(releaseStoreFile, releaseStorePassword, releaseKeyAlias, releaseKeyPassword)
+        .all { !it.isNullOrBlank() }
+    if (hasReleaseSigning) {
+        signingConfigs.create("release") {
+            storeFile = rootProject.file(releaseStoreFile!!)
+            storePassword = releaseStorePassword
+            keyAlias = releaseKeyAlias
+            keyPassword = releaseKeyPassword
+        }
+    }
     buildTypes {
         release {
-            // Signed with the project key so this installs over an existing debug build
-            // instead of demanding an uninstall. What differs is the rest of the build
-            // type: not debuggable, and none of the debug-only fixtures.
-            signingConfig = signingConfigs.getByName("debug")
+            // CI supplies the project release key through environment variables. Fall
+            // back to the local debug key for developer builds where those are absent.
+            signingConfig = if (hasReleaseSigning) signingConfigs.getByName("release")
+                else signingConfigs.getByName("debug")
             isMinifyEnabled = false
         }
     }

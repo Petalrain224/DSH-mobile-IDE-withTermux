@@ -30,9 +30,10 @@ class TimelineTest {
         event("tool/call", JSONObject().put("turn", turn).put("step", step).put("callId", id)
             .put("name", name).put("arguments", JSONObject().put("command", command).toString()))
 
-    private fun result(turn: Int, step: Int, id: String, text: String, error: Boolean = false) =
+    private fun result(turn: Int, step: Int, id: String, text: String, error: Boolean = false,
+                       exitCode: Int? = null) =
         event("tool/result", JSONObject().put("turn", turn).put("step", step).put("callId", id)
-            .put("text", text).put("error", error))
+            .put("text", text).put("error", error).apply { if (exitCode != null) put("exitCode", exitCode) })
 
     private fun thinking(turn: Int, step: Int, text: String) =
         event("assistant/thinking", JSONObject().put("turn", turn).put("step", step).put("text", text))
@@ -118,5 +119,46 @@ class TimelineTest {
 
         assertEquals(5, timeline.size)
         assertEquals(5, timeline.map { it.seq }.distinct().size)
+    }
+
+    @Test
+    fun adjacentThoughtsAndToolsGroupButBubblesBreakTheGroup() {
+        val timeline = buildTimeline(chat(true,
+            message("user", "go", "u"),
+            thinking(1, 1, "plan"),
+            call(1, 2, "a", "bash", "ls"),
+            result(1, 2, "a", "ok"),
+            thinking(1, 3, "next"),
+            message("assistant", "done", "a"),
+            thinking(2, 1, "again"),
+        ))
+        val groups = groupTimeline(timeline)
+        assertEquals(4, groups.size)
+        assertTrue(groups[0] is TimelineGroup.Bubble)
+        assertEquals(3, (groups[1] as TimelineGroup.Steps).items.size)
+        assertTrue(groups[2] is TimelineGroup.Bubble)
+        assertEquals(1, (groups[3] as TimelineGroup.Steps).items.size)
+    }
+
+    @Test
+    fun exitCodesAndPrivilegeAreSurfacedByTheGroup() {
+        val timeline = buildTimeline(chat(true,
+            call(1, 1, "a", "bash", "sudo apt update"),
+            result(1, 1, "a", "failed", exitCode = 17),
+        ))
+        val group = groupTimeline(timeline).single() as TimelineGroup.Steps
+        assertTrue(group.failed)
+        assertTrue(group.privileged)
+        assertEquals(listOf(17), group.exitCodes)
+        assertEquals(17, (timeline.single() as Timeline.Tool).call.exitCode)
+        assertTrue((timeline.single() as Timeline.Tool).call.error)
+    }
+
+    @Test
+    fun privilegeDetectionDoesNotMatchSubstrings() {
+        assertTrue(isPrivilegedCommand("sudo -n ls"))
+        assertTrue(isPrivilegedCommand("echo x; su -c 'id'"))
+        assertTrue(!isPrivilegedCommand("echo sudoers"))
+        assertTrue(!isPrivilegedCommand("pseudocode"))
     }
 }

@@ -102,7 +102,7 @@ private fun PocketApp(model: PocketModel, grant: () -> Unit) {
             Sidebar(state, onSelect = { model.select(it); scope.launch { drawer.close() }; tab = 0 },
                 onAdd = addWorkspace, onChat = { model.openChat(it); tab = 0; scope.launch { drawer.close() } },
                 onNew = { model.newChat(); tab = 0; scope.launch { drawer.close() } }, onSettings = { tab = 3; scope.launch { drawer.close() } },
-                onStarChat = model::starChat, onDeleteChat = model::deleteChat,
+                onStarChat = model::starChat, onDeleteChat = model::deleteChat, onRenameChat = model::renameChat,
                 onStarWorkspace = model::starWorkspace, onDeleteWorkspace = model::deleteWorkspace)
         }
         val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
@@ -179,10 +179,13 @@ private fun PocketApp(model: PocketModel, grant: () -> Unit) {
 @Composable
 private fun Sidebar(state: PocketState, onSelect: (Workspace) -> Unit, onAdd: () -> Unit, onChat: (String) -> Unit,
                     onNew: () -> Unit, onSettings: () -> Unit, onStarChat: (JSONObject) -> Unit,
-                    onDeleteChat: (JSONObject) -> Unit, onStarWorkspace: (Workspace) -> Unit, onDeleteWorkspace: (Workspace) -> Unit) {
+                    onDeleteChat: (JSONObject) -> Unit, onRenameChat: (JSONObject, String) -> Unit,
+                    onStarWorkspace: (Workspace) -> Unit, onDeleteWorkspace: (Workspace) -> Unit) {
     var chatMenu by remember { mutableStateOf<JSONObject?>(null) }
     var workspaceMenu by remember { mutableStateOf<Workspace?>(null) }
     var chatDelete by remember { mutableStateOf<JSONObject?>(null) }
+    var chatRename by remember { mutableStateOf<JSONObject?>(null) }
+    var renameValue by remember { mutableStateOf("") }
     var workspaceDelete by remember { mutableStateOf<Workspace?>(null) }
     Column(Modifier.fillMaxSize().background(Color(0xFFF0F3F9)).padding(18.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 12.dp)) {
@@ -219,18 +222,29 @@ private fun Sidebar(state: PocketState, onSelect: (Workspace) -> Unit, onAdd: ()
             item { Text(tr("最近对话"), color = Color(0xFF64748B), style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(top = 24.dp, bottom = 8.dp)) }
             items(state.chats, key = { it.string("id") }) { chat ->
                 val starred = chat.optBoolean("starred", false)
-                Row(Modifier.fillMaxWidth().clickable { onChat(chat.getString("id")) }.padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(if (starred) Icons.Outlined.Star else Icons.Outlined.ChatBubbleOutline, null,
-                        modifier = Modifier.size(16.dp), tint = if (starred) Color(0xFFE0A800) else Color(0xFF64748B))
-                    Column(Modifier.padding(start = 10.dp).weight(1f)) {
-                        Text(chat.string("title"), maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
-                        val status = chat.string("status")
-                        if (status == "running" || status == "error") Text(
-                            if (status == "running") tr("运行中") else tr("出错"), style = MaterialTheme.typography.labelSmall,
-                            color = if (status == "running") Blue else MaterialTheme.colorScheme.error)
-                    }
-                    IconButton(onClick = { chatMenu = chat }, modifier = Modifier.size(28.dp)) {
-                        Icon(Icons.Outlined.MoreVert, tr("对话操作"), modifier = Modifier.size(16.dp), tint = Color(0xFF94A3B8))
+                val active = state.chat?.string("id") == chat.string("id")
+                Surface(color = if (active) Color(0xFFE8EFFF) else Color.Transparent,
+                    shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth()) {
+                    Row(Modifier.fillMaxWidth().clickable { onChat(chat.getString("id")) }.padding(vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.width(3.dp).height(30.dp).background(if (active) Blue else Color.Transparent,
+                            RoundedCornerShape(2.dp)))
+                        Icon(if (starred) Icons.Outlined.Star else Icons.Outlined.ChatBubbleOutline, null,
+                            modifier = Modifier.padding(start = 8.dp).size(16.dp),
+                            tint = if (starred) Color(0xFFE0A800) else if (active) Blue else Color(0xFF64748B))
+                        Column(Modifier.padding(start = 10.dp).weight(1f)) {
+                            Text(chat.string("title"), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = if (active) FontWeight.Medium else FontWeight.Normal,
+                                color = if (active) Color(0xFF1D4ED8) else Color.Unspecified)
+                            val status = chat.string("status")
+                            if (status == "running" || status == "error") Text(
+                                if (status == "running") tr("运行中") else tr("出错"), style = MaterialTheme.typography.labelSmall,
+                                color = if (status == "running") Blue else MaterialTheme.colorScheme.error)
+                        }
+                        IconButton(onClick = { chatMenu = chat }, modifier = Modifier.size(28.dp)) {
+                            Icon(Icons.Outlined.MoreVert, tr("对话操作"), modifier = Modifier.size(16.dp), tint = Color(0xFF94A3B8))
+                        }
                     }
                 }
             }
@@ -244,6 +258,8 @@ private fun Sidebar(state: PocketState, onSelect: (Workspace) -> Unit, onAdd: ()
             DropdownMenuItem(text = { Text(if (chat.optBoolean("starred", false)) tr("取消星标") else tr("星标置顶")) },
                 leadingIcon = { Icon(if (chat.optBoolean("starred", false)) Icons.Outlined.Star else Icons.Outlined.StarBorder, null) },
                 onClick = { chatMenu = null; onStarChat(chat) })
+            DropdownMenuItem(text = { Text(tr("重命名对话")) }, leadingIcon = { Icon(Icons.Outlined.Edit, null) },
+                onClick = { chatMenu = null; renameValue = chat.string("title"); chatRename = chat })
             DropdownMenuItem(text = { Text(tr("删除对话")) }, leadingIcon = { Icon(Icons.Outlined.Delete, null) },
                 onClick = { chatMenu = null; chatDelete = chat })
         }
@@ -258,6 +274,16 @@ private fun Sidebar(state: PocketState, onSelect: (Workspace) -> Unit, onAdd: ()
                 onClick = { workspaceMenu = null; workspaceDelete = workspace })
         }
     }
+    chatRename?.let { chat -> AlertDialog(onDismissRequest = { chatRename = null },
+        title = { Text(tr("重命名对话")) },
+        text = { OutlinedTextField(renameValue, { renameValue = it }, singleLine = true,
+            label = { Text(tr("对话名称")) }, modifier = Modifier.fillMaxWidth()) },
+        confirmButton = { TextButton(enabled = renameValue.isNotBlank(), onClick = {
+            val value = renameValue.trim()
+            chatRename = null
+            onRenameChat(chat, value)
+        }) { Text(tr("保存")) } },
+        dismissButton = { TextButton(onClick = { chatRename = null }) { Text(tr("取消")) } }) }
     chatDelete?.let { chat -> AlertDialog(onDismissRequest = { chatDelete = null },
         title = { Text(tr("删除这个对话？")) },
         text = { Text(tr("这条对话的消息和工具记录会一并删除，项目文件不受影响。")) },
@@ -281,14 +307,15 @@ private fun ChatPane(state: PocketState, model: PocketModel, onSetup: () -> Unit
     val running = status == "running"
     var input by rememberSaveable(chat.string("id")) { mutableStateOf("") }
     val timeline = remember(chat) { buildTimeline(chat) }
+    val groups = remember(timeline) { groupTimeline(timeline) }
     val lastUser = timeline.lastOrNull { it is Timeline.Bubble && it.role == "user" }?.seq ?: 0
-    val lastAssistantIndex = timeline.indexOfLast { it is Timeline.Bubble && it.role == "assistant" }
+    val lastAssistantIndex = groups.indexOfLast { it is TimelineGroup.Bubble && it.item.role == "assistant" }
     val chatId = chat.string("id")
     var editing by remember(chatId) { mutableStateOf<Timeline.Bubble?>(null) }
     var editText by remember(chatId) { mutableStateOf("") }
     val context = LocalContext.current
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) model.attach(context, uri)
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) model.attachBatch(context, uris)
     }
     val listState = rememberLazyListState()
     // Returning to a transcript (a tab switch, a rotation) resumes where it was
@@ -298,7 +325,7 @@ private fun ChatPane(state: PocketState, model: PocketModel, onSetup: () -> Unit
     LaunchedEffect(chatId) {
         val saved = model.transcriptPosition(chatId)
         if (saved != null) listState.scrollToItem(saved.first, saved.second)
-        else if (timeline.isNotEmpty()) listState.scrollToItem(timeline.lastIndex)
+        else if (groups.isNotEmpty()) listState.scrollToItem(groups.lastIndex)
     }
     DisposableEffect(chatId) {
         onDispose {
@@ -310,22 +337,22 @@ private fun ChatPane(state: PocketState, model: PocketModel, onSetup: () -> Unit
     LaunchedEffect(lastUser) {
         if (lastUser != 0 && lastUser != seenUser) {
             seenUser = lastUser
-            if (timeline.isNotEmpty()) listState.animateScrollToItem(timeline.lastIndex)
+            if (groups.isNotEmpty()) listState.animateScrollToItem(groups.lastIndex)
         }
     }
     // Otherwise follow only while the reader is already at the bottom, and never
     // on the first composition, which would undo the restore above.
     var followArmed by remember(chatId) { mutableStateOf(false) }
-    LaunchedEffect(timeline.size) {
+    LaunchedEffect(groups.size) {
         if (!followArmed) { followArmed = true; return@LaunchedEffect }
-        if (timeline.isNotEmpty() && !listState.canScrollForward) listState.animateScrollToItem(timeline.lastIndex)
+        if (groups.isNotEmpty() && !listState.canScrollForward) listState.animateScrollToItem(groups.lastIndex)
     }
     // The keyboard takes height away from the transcript, which would leave the newest
     // message below the fold. Opening it means the reader is about to write, so bring
     // the end of the conversation with it.
     val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     LaunchedEffect(imeVisible) {
-        if (imeVisible && timeline.isNotEmpty()) listState.animateScrollToItem(timeline.lastIndex)
+        if (imeVisible && groups.isNotEmpty()) listState.animateScrollToItem(groups.lastIndex)
     }
     Column(Modifier.fillMaxSize()) {
         LazyColumn(state = listState, modifier = Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(horizontal = 24.dp, vertical = 20.dp), verticalArrangement = Arrangement.spacedBy(22.dp)) {
@@ -336,12 +363,13 @@ private fun ChatPane(state: PocketState, model: PocketModel, onSetup: () -> Unit
                     Text(tr("描述任务，DSH 会在当前项目里工作。"), color = Color(0xFF64748B), modifier = Modifier.padding(top = 10.dp))
                 }
             }
-            itemsIndexed(timeline, key = { _, item -> item.seq }) { index, item ->
-                TimelineRow(item, running = running && index == timeline.lastIndex,
+            itemsIndexed(groups, key = { _, group -> "group-${group.seq}" }) { index, group ->
+                TimelineGroupRow(group, running = running && index == groups.lastIndex,
                     interactionsEnabled = !running,
                     canRegenerate = index == lastAssistantIndex && !running,
                     onEdit = { bubble -> editing = bubble; editText = bubble.text },
-                    onRegenerate = { model.regenerate() })
+                    onRegenerate = { model.regenerate() },
+                    onOpenAttachment = { attachment -> model.openAttachment(attachment.path, attachment.name) })
             }
             if (running) item { Row(verticalAlignment = Alignment.CenterVertically) { CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp); Text(tr("DSH 正在工作…"), modifier = Modifier.padding(start = 10.dp), color = Color(0xFF64748B)) } }
             if (chat.string("error").isNotBlank()) item { Text(chat.string("error"), color = MaterialTheme.colorScheme.error) }
@@ -349,11 +377,22 @@ private fun ChatPane(state: PocketState, model: PocketModel, onSetup: () -> Unit
         // Every chat is continuable, including one restored from a previous run:
         // the engine keeps its sessions under DSH_HOME, so asking again resumes it.
         Column(Modifier.padding(horizontal = 20.dp, vertical = 12.dp).widthIn(max = 1000.dp).fillMaxWidth()) {
-            if (state.pendingAttachments.isNotEmpty()) Row(Modifier.padding(bottom = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                state.pendingAttachments.forEach { file ->
-                    InputChip(selected = false, onClick = { model.removeAttachment(file.name) },
-                        label = { Text(file.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                        trailingIcon = { Icon(Icons.Outlined.Close, tr("移除附件"), Modifier.size(16.dp)) })
+            if (state.pendingAttachments.isNotEmpty()) {
+                LazyRow(Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(state.pendingAttachments, key = { it.id }) { file ->
+                        InputChip(selected = false,
+                            onClick = { if (file.path.isNotBlank()) model.openAttachment(file.path, file.name) },
+                            label = { Text(file.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            leadingIcon = {
+                                Icon(if (file.mimeType.startsWith("image/")) Icons.Outlined.Image
+                                    else Icons.Outlined.InsertDriveFile, null, modifier = Modifier.size(16.dp))
+                            },
+                            trailingIcon = { IconButton(onClick = { model.removeAttachment(file.id) },
+                                modifier = Modifier.size(22.dp)) {
+                                Icon(Icons.Outlined.Close, tr("移除附件"), Modifier.size(16.dp))
+                            } })
+                    }
                 }
             }
             OutlinedTextField(value = input, onValueChange = { input = it }, placeholder = { Text(tr("描述你想完成的任务…")) }, modifier = Modifier.fillMaxWidth(), minLines = 2, maxLines = 6,
@@ -542,6 +581,18 @@ private fun EnvironmentCard(
 }
 
 @Composable
+private fun InfoRow(label: String, value: String, emphasize: Boolean = false) {
+    Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), verticalAlignment = Alignment.Top) {
+        Text(label, style = MaterialTheme.typography.bodySmall, color = Color(0xFF64748B),
+            modifier = Modifier.width(92.dp))
+        Text(value.ifBlank { "—" }, style = MaterialTheme.typography.bodySmall,
+            fontWeight = if (emphasize) FontWeight.Medium else FontWeight.Normal,
+            fontFamily = if (emphasize) FontFamily.Monospace else FontFamily.Default,
+            modifier = Modifier.weight(1f))
+    }
+}
+
+@Composable
 private fun ConnectionEnvironmentCard(state: PocketState, model: PocketModel, grant: () -> Unit, safe: (() -> Unit) -> Unit) {
     val context = LocalContext.current
     val result by TermuxConnection.lastResult.collectAsStateWithLifecycle()
@@ -552,10 +603,14 @@ private fun ConnectionEnvironmentCard(state: PocketState, model: PocketModel, gr
     // only read when Termux loads its settings.
     val permissionCommand = TermuxConnection.setupCommand
     LaunchedEffect(Unit) { TermuxConnection.refreshPermission(context) }
+    val health = state.health
     EnvironmentCard(
         title = tr("连接与权限"),
         icon = Icons.Outlined.Link,
-        subtitle = if (state.connected) tr("Termux 已连接") else tr("完成首次连接"),
+        subtitle = if (state.connected) {
+            tr("Termux 已连接") + " · v" + health?.string("version").orEmpty().ifBlank { "?" } +
+                " · " + health?.string("address").orEmpty().ifBlank { "127.0.0.1" }
+        } else tr("完成首次连接"),
         initiallyExpanded = !state.connected,
     ) {
         if (!state.connected) {
@@ -612,6 +667,22 @@ private fun ConnectionEnvironmentCard(state: PocketState, model: PocketModel, gr
             // ③ Everything is in place: one tap does the rest.
             Button(enabled = permitted && !state.connecting, onClick = { model.connect(firstRun = true) }) {
                 Text(tr("③ 一键完成首次连接"))
+            }
+        }
+        if (state.connected && health != null) {
+            Surface(shape = RoundedCornerShape(12.dp), color = Color(0xFFF8FAFC),
+                modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(tr("本地服务状态"), style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium, modifier = Modifier.padding(bottom = 4.dp))
+                    InfoRow(tr("服务版本"), health.string("version"))
+                    InfoRow(tr("监听地址"), health.string("address"))
+                    InfoRow(tr("进程 PID"), health.optInt("pid", 0).toString())
+                    InfoRow(tr("平台 / 架构"), health.string("platform") + " / " + health.string("arch"))
+                    InfoRow(tr("Node"), health.string("node"))
+                    InfoRow(tr("Python"), if (health.optBoolean("python")) tr("已就绪") else tr("未检测到"))
+                    InfoRow(tr("工作区 / 会话"), health.optInt("workspaces").toString() + " / " + health.optInt("sessions"))
+                }
             }
         }
         Button(onClick = { model.connect() }, enabled = !state.connecting) {
@@ -701,21 +772,31 @@ private fun ConnectionEnvironmentCard(state: PocketState, model: PocketModel, gr
 @Composable
 private fun DshEngineEnvironmentCard(state: PocketState, model: PocketModel, safe: (() -> Unit) -> Unit) {
     val context = LocalContext.current
+    val health = state.health
+    val engine = health?.optJSONObject("engine")
+    val dsh = health?.string("dsh").orEmpty()
+    val profile = health?.string("dshProfile").orEmpty()
+        .ifBlank { engine?.string("profile").orEmpty() }
+    val runningSessions = engine?.optInt("runningSessions", 0) ?: 0
+    val liveProcesses = engine?.optInt("liveProcesses", 0) ?: 0
+    val sessions = engine?.optInt("sessions", 0) ?: 0
     EnvironmentCard(
         title = tr("DSH 引擎"),
         icon = Icons.Outlined.Build,
-        subtitle = if (state.health?.string("dsh").isNullOrBlank()) tr("尚未检测到引擎") else tr("已发现 DSH · SDK 模式"),
+        subtitle = when {
+            dsh.isBlank() -> tr("尚未检测到引擎")
+            profile == "sdk" -> tr("SDK 完整模式") + " · " + tr("运行中 ") + runningSessions
+            else -> tr("SDK 极简模式") + " · " + tr("运行中 ") + runningSessions
+        },
     ) {
         var maintenance by remember { mutableStateOf(false) }
-        if (state.health?.string("dsh").isNullOrBlank()) {
+        if (dsh.isBlank()) {
             Button(onClick = { model.installEngine() }, enabled = state.connected && !state.engineRunning) {
                 Text(if (state.engineRunning) tr("正在安装…") else tr("安装引擎"))
             }
             // The installer runs inside Termux, so its own log is streamed back
             // here and followed: stage, clock, and the tail scrolling itself.
             if (state.engineStage.isNotBlank()) {
-                // The size is the answer to "is anything happening" during the
-                // download, which npm keeps silent about.
                 val progress = listOf(state.engineStage,
                     state.engineSize.takeIf { it.isNotBlank() }?.let { tr("已下载 ") + it },
                     state.engineSeconds.toString() + tr(" 秒")).filterNotNull().joinToString(" · ")
@@ -731,6 +812,42 @@ private fun DshEngineEnvironmentCard(state: PocketState, model: PocketModel, saf
                 }
             }
         } else {
+            Surface(shape = RoundedCornerShape(12.dp), color = Color(0xFFF8FAFC),
+                modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(tr("引擎状态"), style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium, modifier = Modifier.padding(bottom = 4.dp))
+                    InfoRow(tr("安装路径"), dsh, emphasize = true)
+                    InfoRow(tr("当前 Profile"), profile.ifBlank { "sdk-minimal" })
+                    InfoRow(tr("运行中会话"), runningSessions.toString())
+                    InfoRow(tr("活跃引擎进程"), liveProcesses.toString())
+                    InfoRow(tr("保存的会话"), sessions.toString())
+                    InfoRow(tr("平台 / 架构"), health?.string("platform").orEmpty() + " / " + health?.string("arch").orEmpty())
+                    InfoRow(tr("Node"), health?.string("node").orEmpty())
+                    InfoRow(tr("Python"), if (health?.optBoolean("python") == true) tr("已就绪") else tr("未检测到"))
+                }
+            }
+            Text(tr("SDK 运行模式"), fontWeight = FontWeight.Medium, style = MaterialTheme.typography.bodyMedium)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(selected = profile == "sdk-minimal",
+                    enabled = state.connected && !state.engineSwitching && runningSessions == 0,
+                    onClick = { model.setEngineMode("sdk-minimal") },
+                    label = { Text(tr("极简 sdk-minimal")) })
+                FilterChip(selected = profile == "sdk",
+                    enabled = state.connected && !state.engineSwitching && runningSessions == 0,
+                    onClick = { model.setEngineMode("sdk") },
+                    label = { Text(tr("完整 sdk")) })
+            }
+            Text(if (runningSessions > 0) tr("有会话正在运行，停止后才能切换模式。")
+                else tr("模式是引擎启动参数；切换后会重启空闲引擎，聊天记录和工作区不会丢失。"),
+                style = MaterialTheme.typography.bodySmall, color = Color(0xFF64748B))
+            if (state.engineSwitching) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                    Text(tr("正在切换并重启空闲引擎…"), modifier = Modifier.padding(start = 8.dp),
+                        style = MaterialTheme.typography.bodySmall)
+                }
+            }
             TextButton(onClick = { maintenance = !maintenance }) { Text(tr("维护选项")) }
             if (maintenance) {
                 OutlinedButton(onClick = { model.installEngine() }, enabled = state.connected && !state.engineRunning) {
@@ -760,11 +877,11 @@ private fun EnvironmentPane(state: PocketState, model: PocketModel, grant: () ->
             ApiPresetsPane(state, model)
         }
         EnvironmentCard(
-            title = tr("功能与插件"),
+            title = tr("Agent 与插件设置"),
             icon = Icons.Outlined.Extension,
-            subtitle = tr("开关随官方 DSH 引擎安装的功能插件"),
+            subtitle = tr("配置 Agent 行为预设，查看并安装当前 Profile 的插件"),
         ) {
-            FeatureSettingsPane(state, model)
+            AgentAndPluginSettingsPane(state, model)
         }
         EnvironmentCard(
             title = tr("手机控制"),

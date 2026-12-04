@@ -8,6 +8,7 @@ import { ApiError, safeEqual, writeJson, readJson, executable } from './util.mjs
 import { Workspaces } from './workspaces.mjs';
 import { Terminals } from './terminals.mjs';
 import { DshSessions } from './dsh.mjs';
+import { Plugins } from './plugins.mjs';
 import { inLanguage, languageOf, t } from './i18n.mjs';
 import { connectionSettings, listModels } from './providers.mjs';
 
@@ -43,7 +44,7 @@ async function bodyOf(request) {
     size += chunk.length;
     // File saves are the reason this is not 512 KB: an edited source file has to
     // fit in the request body, and the endpoint is loopback-only and token-gated.
-    if (size > 8 * 1024 * 1024) throw new ApiError(413, t('请求内容过大'));
+    if (size > 32 * 1024 * 1024) throw new ApiError(413, t('请求内容过大'));
     chunks.push(chunk);
   }
   try {
@@ -76,6 +77,11 @@ function attachFile(body) {
 export function createBridge({ stateDir, token, dshOptions = {} }) {
   if (typeof token !== 'string' || token.length < 32) throw new Error('Bridge token must contain at least 32 characters');
   const workspaces = new Workspaces(stateDir, dshOptions), terminals = new Terminals(), chats = new DshSessions(stateDir, dshOptions);
+  const plugins = new Plugins(stateDir, {
+    mode: () => chats.engineMode,
+    bin: () => chats.dshBin(),
+    command: dshOptions.pluginCommand,
+  });
   const server = http.createServer(async (req, res) => {
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     res.setHeader('Cache-Control', 'no-store');
@@ -93,10 +99,18 @@ export function createBridge({ stateDir, token, dshOptions = {} }) {
       const body = method === 'POST' ? await bodyOf(req) : {};
       let result;
       if (method === 'POST' && parts[1] === 'providers' && parts[2] === 'models') result = await listModels(connectionSettings(body));
-      else if (method === 'GET' && parts[1] === 'health') result = { version: '0.6.8', platform: process.platform, arch: process.arch,
-        home: os.homedir(), prefix: process.env.PREFIX || '', node: process.version, python: !!(executable('python3') || executable('python')),
-        dsh: chats.dshBin(), dshProfile: 'sdk-minimal', pid: process.pid };
+      else if (method === 'GET' && parts[1] === 'health') result = { version: '0.7.0', bridge: '0.7.0',
+        platform: process.platform, arch: process.arch, home: os.homedir(), prefix: process.env.PREFIX || '',
+        node: process.version, python: !!(executable('python3') || executable('python')),
+        dsh: chats.dshBin(), dshProfile: chats.engineMode, engine: chats.engineStatus(),
+        address: '127.0.0.1:' + (server.address()?.port || 8765), pid: process.pid,
+        workspaces: workspaces.all().length, sessions: chats.list().length };
       else if (method === 'POST' && parts[1] === 'attach') result = attachFile(body);
+      else if (method === 'GET' && parts[1] === 'engine' && parts[2] === 'mode') result = chats.engineStatus();
+      else if (method === 'POST' && parts[1] === 'engine' && parts[2] === 'mode') result = chats.setEngineMode(body.mode);
+      else if (method === 'GET' && parts[1] === 'plugins') result = plugins.inventory();
+      else if (method === 'POST' && parts[1] === 'plugins' && parts[2] === 'install') result = plugins.install(body.spec);
+      else if (method === 'GET' && parts[1] === 'plugins' && parts[2] === 'install' && parts[3]) result = plugins.job(parts[3]);
       else if (method === 'GET' && parts[1] === 'shortcuts') result = { items: await workspaces.shortcuts((url.searchParams.get('external') || '').split('\n')) };
       else if (method === 'POST' && parts[1] === 'workspace-check') result = await workspaces.validate(body.path);
       else if (method === 'GET' && parts[1] === 'browse') result = await workspaces.browse(url.searchParams.get('path') || undefined, url.searchParams.get('dirs') === 'true');
@@ -139,6 +153,7 @@ export function createBridge({ stateDir, token, dshOptions = {} }) {
       else if (method === 'POST' && parts[1] === 'chats' && parts[3] === 'stop') result = chats.stop(parts[2]);
       else if (method === 'POST' && parts[1] === 'chats' && parts[3] === 'resume') result = chats.resume(parts[2]);
       else if (method === 'POST' && parts[1] === 'chats' && parts[3] === 'star') result = chats.star(parts[2], body.starred);
+      else if (method === 'POST' && parts[1] === 'chats' && parts[3] === 'title') result = chats.rename(parts[2], body.title);
       else if (method === 'POST' && parts[1] === 'chats' && parts[3] === 'rewind') result = chats.rewind(parts[2], body.messageSeq);
       else if (method === 'GET' && parts[1] === 'features') result = chats.features.list();
       else if (method === 'POST' && parts[1] === 'features') result = chats.features.set(body.id, body.enabled);

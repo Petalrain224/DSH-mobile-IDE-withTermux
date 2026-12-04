@@ -59,4 +59,28 @@ class Secrets(context: Context) {
             JSONObject().put("id", it.id).put("name", it.name).put("group", it.group).put("settings", it.settings.json())
         })).toString())
     }
+
+    /** Behaviour presets are small text records; keep them encrypted with the rest. */
+    fun agentPresets(): Pair<String, List<AgentPreset>> {
+        val defaults = AgentPresets.builtIns()
+        val saved = read("agent-presets")?.let { runCatching { JSONObject(it) }.getOrNull() }
+        val custom = saved?.optJSONArray("custom")?.let { array ->
+            (0 until array.length()).mapNotNull { index ->
+                array.optJSONObject(index)?.let { AgentPreset.from(it).copy(builtIn = false) }
+            }
+        }.orEmpty()
+        val items = defaults + custom
+        val active = saved?.optString("activeId", "").orEmpty()
+            .takeIf { id -> items.any { it.id == id } } ?: "standard"
+        return active to items
+    }
+
+    fun saveAgentPresets(activeId: String, items: List<AgentPreset>) {
+        val custom = items.filterNot { it.builtIn }.map {
+            JSONObject().put("id", it.id).put("name", it.name)
+                .put("description", it.description).put("prompt", it.prompt)
+        }
+        write("agent-presets", JSONObject().put("activeId", activeId)
+            .put("custom", JSONArray(custom)).toString())
+    }
 }

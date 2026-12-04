@@ -28,11 +28,33 @@ function summarizeEvent(event) {
       arguments: clip(typeof data.arguments === 'string' ? data.arguments : JSON.stringify(data.arguments || {}), 4000) };
   }
   if (event.type === 'tool/result') {
+    const output = resultText(data);
+    // SDK versions differ in where they expose a process status. Keep the
+    // field when present, and fall back to the shell's own completion marker
+    // (the Android bash adapter prints it in the visible tool result).
+    const candidates = [data.exitCode, data.exit_code, data.message?.exitCode,
+      data.meta?.exitCode, data.result?.exitCode];
+    let exitCode = candidates.map(Number).find(Number.isFinite);
+    if (exitCode === undefined) {
+      const marker = output.match(/Command finished with exit code\s+(-?\d+)/i);
+      if (marker) exitCode = Number(marker[1]);
+    }
     return { turn: data.turn, step: data.step, callId: data.toolCallId || data.message?.toolCallId,
-      text: clip(resultText(data), 4000), error: Boolean(data.message?.error || data.error) };
+      text: clip(output, 4000), error: Boolean(data.message?.error || data.error),
+      ...(Number.isInteger(exitCode) ? { exitCode } : {}) };
   }
   if (event.type === 'turn/end') return { turn: data.turn, reason: data.reason };
   return { turn: data.turn, note: clip(JSON.stringify(data), 1000) };
+}
+
+/** Keep only display-safe attachment fields in a durable user message. */
+function messageAttachments(value) {
+  if (!Array.isArray(value)) return [];
+  return value.slice(0, 12).map(file => ({
+    name: String(file?.name || 'file').slice(0, 200),
+    mimeType: String(file?.mimeType || 'application/octet-stream').slice(0, 200),
+    ...(typeof file?.path === 'string' && file.path ? { path: file.path } : {}),
+  }));
 }
 
 export class DshSessions {
@@ -42,6 +64,9 @@ export class DshSessions {
     this.sessions = new Map();
     this.saves = new Map();
     this.features = new DshFeatures(stateDir);
+    this.modeFile = path.join(stateDir, 'engine-mode.json');
+    const savedMode = readJson(this.modeFile, null);
+    this.engineMode = ['sdk', 'sdk-minimal'].includes(savedMode?.mode) ? savedMode.mode : 'sdk-minimal';
     const dir = path.join(stateDir, 'chats');
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     for (const name of fs.readdirSync(dir).filter(n => n.endsWith('.json'))) {
@@ -86,6 +111,36 @@ export class DshSessions {
     return this.options.dshBin || (fs.existsSync(path.join(this.stateDir, 'runtime', '.pocket-ready'))
       ? executable(path.join(this.stateDir, 'runtime', 'bin', 'dsh-pocket')) : null) || executable('dsh');
   }
+  /**
+   * The SDK profile is a startup argument, so a mode change is deliberately
+   * explicit: running turns are refused, idle engine processes are retired, and
+   * the next prompt starts the same durable session under the new profile.
+   */
+  engineStatus() {
+    const items = [...this.sessions.values()];
+    return {
+      profile: this.engineMode,
+      modes: [
+        { id: 'sdk-minimal', name: 'SDK 极简模式', description: '轻量常驻 Shell，资源占用低' },
+        { id: 'sdk', name: 'SDK 完整模式', description: '完整 SDK profile，加载更多官方能力' },
+      ],
+      dsh: this.dshBin(),
+      runningSessions: items.filter(item => item.status === 'running').length,
+      liveProcesses: items.filter(item => item.process).length,
+      sessions: items.length,
+    };
+  }
+  setEngineMode(value) {
+    if (!['sdk', 'sdk-minimal'].includes(value)) throw new ApiError(400, t('未知的 DSH 引擎模式'));
+    const running = [...this.sessions.values()].some(item => item.status === 'running');
+    if (running) throw new ApiError(409, t('请先停止正在运行的任务，再切换引擎模式'));
+    this.engineMode = value;
+    writeJson(this.modeFile, { mode: value });
+    // Existing idle children were started with the old --profile. Retire them
+    // now; the transcript and engine session ids remain intact for the restart.
+    for (const item of this.sessions.values()) if (item.process) this.terminate(item);
+    return this.engineStatus();
+  }
   create(workspace) {
     const item = { id: `pocket-${crypto.randomUUID()}`, workspaceId: workspace.id, cwd: workspace.path,
       title: t('新会话'), messages: [], events: [], seq: 0, status: 'ready', revision: 0, createdAt: Date.now(), starred: false,
@@ -124,6 +179,17 @@ export class DshSessions {
   star(id, value) {
     const item = this.get(id);
     item.starred = value === true;
+    this.touch(item);
+    this.flush(item);
+    return this.snapshot(item);
+  }
+  /** Give a conversation a durable user-facing name. */
+  rename(id, value) {
+    const item = this.get(id);
+    const title = text(value, t('会话名称'), 120).trim();
+    if (!title) throw new ApiError(400, t('会话名称不能为空'));
+    item.title = title;
+    item.titleEdited = true;
     this.touch(item);
     this.flush(item);
     return this.snapshot(item);
@@ -304,17 +370,24 @@ export class DshSessions {
     env.HOME = path.resolve(this.stateDir, '../../..');
     env.POCKET_API_KEY = item.apiKey;
     env.DEEPSEEK_API_KEY = item.apiKey;
+    // sdk-minimal reads this as the complete persona. An empty prompt keeps the
+    // official default instead of leaking a stale parent-process value.
+    const systemPrompt = typeof item.agentPreset?.prompt === 'string' ? item.agentPreset.prompt.trim() : '';
+    if (systemPrompt) env.DSH_SYSTEM_PROMPT = systemPrompt;
+    else delete env.DSH_SYSTEM_PROMPT;
     if (settings.phone) {
       env.POCKET_RUNTIME = runtime;
       env.POCKET_PHONE_TOKEN = settings.phone.token;
       env.POCKET_PHONE_PORT = String(settings.phone.port);
       env.POCKET_PHONE_VISION = '1';
     }
-    const [command, ...args] = this.options.command || [binary, '--profile', 'sdk-minimal'];
+    const [command, ...args] = this.options.command || [binary, '--profile', this.engineMode];
     args.push('--patch', writeProviderPatch(this.stateDir, item.id, settings));
     args.push('--patch', this.features.writePatch());
     item.connectionSignature = connectionSignature(settings);
     item.featureSignature = this.features.signature();
+    item.agentSignature = String(item.agentPreset?.id || 'standard') + ':' + systemPrompt;
+    item.engineModeSignature = this.engineMode;
     const child = spawn(command, args, { cwd: item.cwd, env, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'] });
     // Every handler below is fenced by this generation. A child that is replaced
     // by a later start (or nulled by resume/stop) must not touch session state.
@@ -437,16 +510,25 @@ export class DshSessions {
     // the chat is idle (the status check above admits only 'ready'), so retiring
     // the old process is invisible: the transcript stays, and the replacement
     // resumes the same engine session.
+    const agentPreset = body.agentPreset && typeof body.agentPreset === 'object' ? {
+      id: String(body.agentPreset.id || 'standard').slice(0, 80),
+      name: String(body.agentPreset.name || '').slice(0, 120),
+      prompt: String(body.agentPreset.prompt || '').slice(0, 20000),
+    } : { id: 'standard', name: 'Standard', prompt: '' };
+    const agentSignature = agentPreset.id + ':' + agentPreset.prompt.trim();
+    item.agentPreset = agentPreset;
     if (item.process && (item.connectionSignature !== connectionSignature(settings) ||
-      item.featureSignature !== this.features.signature())) this.terminate(item);
+      item.featureSignature !== this.features.signature() || item.agentSignature !== agentSignature)) this.terminate(item);
     if (!this.dshBin()) throw new ApiError(409, t('尚未安装 DSH，请先在环境页安装引擎'));
     item.status = 'running';
     item.error = undefined;
     item.receipt = null;
     item.consumed = false;
     item.notificationBuffer = [];
-    item.messages.push({ id: crypto.randomUUID(), role: 'user', text: body.prompt, time: Date.now(), seq: ++item.seq });
-    if (item.title === t('新会话')) item.title = body.prompt.slice(0, 40);
+    const attachments = messageAttachments(body.attachments);
+    item.messages.push({ id: crypto.randomUUID(), role: 'user', text: body.prompt, time: Date.now(), seq: ++item.seq,
+      ...(attachments.length ? { attachments } : {}) });
+    if (!item.titleEdited && item.title === t('新会话')) item.title = body.prompt.slice(0, 40);
     this.touch(item);
     this.flush(item);
     const runId = ++item.runId;
@@ -459,9 +541,15 @@ export class DshSessions {
         // Images travel as their own content blocks, which is what the desktop client
         // does when a picture is pasted into the prompt. Anything else is refused here
         // rather than handed to the engine as an unreadable block.
-        const enginePrompt = item.replayContext ? item.replayContext + '\n\n---\n用户的新消息：\n' + body.prompt : body.prompt;
+        const attachmentFiles = Array.isArray(body.attachments) ? body.attachments.slice(0, 12) : [];
+        const filePaths = attachmentFiles.map(file => typeof file?.path === 'string' ? file.path : '')
+          .filter(Boolean);
+        const basePrompt = item.replayContext ? item.replayContext + '\n\n---\n用户的新消息：\n' + body.prompt : body.prompt;
+        const enginePrompt = filePaths.length
+          ? basePrompt + '\n\n附件（可读取）：\n' + filePaths.map(file => '- ' + file).join('\n')
+          : basePrompt;
         const blocks = [{ type: 'text', text: enginePrompt }];
-        for (const file of Array.isArray(body.attachments) ? body.attachments.slice(0, 4) : []) {
+        for (const file of attachmentFiles) {
           const mimeType = String(file?.mimeType || '');
           if (typeof file?.data !== 'string' || !/^image\/(png|jpeg|webp|gif)$/.test(mimeType)) continue;
           if (file.data.length > 6 * 1024 * 1024) throw new ApiError(400, t('图片过大，请压缩后再发送'));

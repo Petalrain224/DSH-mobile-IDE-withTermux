@@ -27,7 +27,13 @@ data class Shortcut(val label: String, val path: String, val available: Boolean,
  * A file the user picked. Images carry base64 and travel as picture blocks; anything
  * else carries the path it was stored at inside the workspace.
  */
-data class Attachment(val name: String, val mimeType: String, val data: String = "", val path: String = "")
+data class Attachment(val name: String, val mimeType: String, val data: String = "", val path: String = "",
+                      val id: String = UUID.randomUUID().toString())
+
+data class InstalledPlugin(val name: String, val version: String, val source: String)
+
+data class PluginInstallJob(val id: String, val spec: String, val status: String,
+                            val log: String = "", val error: String = "", val profile: String = "")
 
 data class PocketState(
     val connected: Boolean = false, val connecting: Boolean = false, val health: JSONObject? = null,
@@ -55,6 +61,12 @@ data class PocketState(
     val featureSaving: String? = null, val featuresError: String? = null,
     /** DeepSeek account balance. Only official DeepSeek endpoints are queried. */
     val balance: DeepSeekBalance? = null, val balanceLoading: Boolean = false, val balanceError: String? = null,
+    /** Prompt-level agent presets and the SDK profile selected in the engine card. */
+    val agentPresets: List<AgentPreset> = AgentPresets.builtIns(), val activeAgentPresetId: String = "standard",
+    val engineSwitching: Boolean = false,
+    /** Installed DSH profile dependencies and the asynchronous plugin installer. */
+    val plugins: List<InstalledPlugin> = emptyList(), val pluginsLoading: Boolean = false,
+    val pluginsError: String? = null, val pluginJob: PluginInstallJob? = null,
 )
 
 class PocketModel(application: Application) : AndroidViewModel(application) {
@@ -62,8 +74,10 @@ class PocketModel(application: Application) : AndroidViewModel(application) {
     val token = secrets.token()
     val api = BridgeApi(token)
     private val savedPresets = secrets.presets()
+    private val savedAgents = secrets.agentPresets()
     private val mutable = MutableStateFlow(PocketState(settings = savedPresets.second.firstOrNull { it.id == savedPresets.first }?.settings ?: savedPresets.second.first().settings,
-        activePresetId = savedPresets.first, presets = savedPresets.second))
+        activePresetId = savedPresets.first, presets = savedPresets.second,
+        agentPresets = savedAgents.second, activeAgentPresetId = savedAgents.first))
     val state = mutable.asStateFlow()
     private var monitor: Job? = null
     private var streamCall: Call? = null
@@ -76,6 +90,7 @@ class PocketModel(application: Application) : AndroidViewModel(application) {
     private var shortcutsCall: Job? = null
     private var browsingDirectoriesOnly = false
     private var balancePoll: Job? = null
+    private var pluginPoll: Job? = null
 
     init {
         PhoneControl.load(application)
@@ -170,6 +185,110 @@ class PocketModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** Read the dependencies installed into the active DSH profile. */
+    fun loadPlugins() {
+        if (state.value.pluginsLoading) return
+        mutable.update { it.copy(pluginsLoading = true, pluginsError = null) }
+        viewModelScope.launch {
+            try {
+                val body = withContext(Dispatchers.IO) { api.call("plugins") }
+                val items = body.objects("items").map {
+                    InstalledPlugin(it.string("name"), it.string("version"), it.string("source", "third-party"))
+                }
+                mutable.update { it.copy(plugins = items, pluginsLoading = false) }
+            } catch (e: CancellationException) {
+                mutable.update { it.copy(pluginsLoading = false) }
+                throw e
+            } catch (e: Exception) {
+                mutable.update { it.copy(pluginsLoading = false, pluginsError = e.message ?: tr("无法读取插件列表")) }
+            }
+        }
+    }
+
+    /** Launch the official CLI asynchronously; installs can take minutes. */
+    fun installPlugin(spec: String) {
+        if (state.value.pluginJob?.status == "running") return
+        viewModelScope.launch {
+            try {
+                val body = withContext(Dispatchers.IO) {
+                    api.call("plugins/install", "POST", JSONObject().put("spec", spec.trim()))
+                }
+                val job = PluginInstallJob(body.string("id"), body.string("spec"), body.string("status"),
+                    body.string("log"), body.string("error"), body.string("profile"))
+                mutable.update { it.copy(pluginJob = job, pluginsError = null) }
+                pollPlugin(job.id)
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { mutable.update { it.copy(pluginsError = e.message ?: tr("插件安装失败")) } }
+        }
+    }
+
+    private fun pollPlugin(id: String) {
+        pluginPoll?.cancel()
+        pluginPoll = viewModelScope.launch {
+            while (true) {
+                delay(1200)
+                try {
+                    val body = withContext(Dispatchers.IO) { api.call("plugins/install/$id") }
+                    val job = PluginInstallJob(body.string("id"), body.string("spec"), body.string("status"),
+                        body.string("log"), body.string("error"), body.string("profile"))
+                    mutable.update { it.copy(pluginJob = job) }
+                    if (job.status != "running") {
+                        if (job.status == "succeeded") loadPlugins()
+                        break
+                    }
+                } catch (e: CancellationException) { throw e }
+                catch (e: Exception) { mutable.update { it.copy(pluginsError = e.message ?: tr("无法查询插件安装状态")) }; break }
+            }
+        }
+    }
+    fun clearPluginJob() = mutable.update { it.copy(pluginJob = null) }
+
+    /** Switch the SDK profile. The bridge refuses while a turn is running. */
+    fun setEngineMode(mode: String) {
+        if (state.value.engineSwitching) return
+        mutable.update { it.copy(engineSwitching = true) }
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    api.call("engine/mode", "POST", JSONObject().put("mode", mode))
+                }
+                val health = withContext(Dispatchers.IO) { api.health() }
+                mutable.update { it.copy(health = health, engineSwitching = false) }
+                loadPlugins()
+            } catch (e: CancellationException) {
+                mutable.update { it.copy(engineSwitching = false) }
+                throw e
+            } catch (e: Exception) {
+                mutable.update { it.copy(engineSwitching = false) }
+                error(e.message ?: tr("切换引擎模式失败"))
+            }
+        }
+    }
+
+    /** Select a prompt-level agent preset and persist it for the next launch. */
+    fun selectAgentPreset(id: String) {
+        val items = state.value.agentPresets
+        if (items.none { it.id == id }) return
+        secrets.saveAgentPresets(id, items)
+        mutable.update { it.copy(activeAgentPresetId = id) }
+    }
+
+    fun addCustomAgentPreset(name: String, prompt: String) {
+        if (name.isBlank()) { error(tr("请填写预设名称")); return }
+        val preset = AgentPreset(UUID.randomUUID().toString(), name.trim(),
+            tr("用户自定义行为预设"), prompt.trim(), builtIn = false)
+        val items = state.value.agentPresets + preset
+        secrets.saveAgentPresets(preset.id, items)
+        mutable.update { it.copy(agentPresets = items, activeAgentPresetId = preset.id) }
+    }
+
+    fun deleteCustomAgentPreset(id: String) {
+        val items = state.value.agentPresets.filterNot { it.id == id && !it.builtIn }
+        val active = if (items.any { it.id == state.value.activeAgentPresetId }) state.value.activeAgentPresetId else "standard"
+        secrets.saveAgentPresets(active, items)
+        mutable.update { it.copy(agentPresets = items, activeAgentPresetId = active) }
+    }
+
     /** Runs at most one balance request at a time; a newer request always wins. */
     private var balanceRevision = 0
     fun refreshBalance(silent: Boolean = false) {
@@ -213,37 +332,69 @@ class PocketModel(application: Application) : AndroidViewModel(application) {
             }
         }
     }
-    fun removeAttachment(name: String) = mutable.update { it.copy(pendingAttachments = it.pendingAttachments.filterNot { file -> file.name == name }) }
+    fun removeAttachment(id: String) = mutable.update {
+        it.copy(pendingAttachments = it.pendingAttachments.filterNot { file -> file.id == id })
+    }
     fun clearAttachments() = mutable.update { it.copy(pendingAttachments = emptyList()) }
     /**
-     * Images are shrunk and handed over as pictures. Everything else is written into
-     * the workspace and passed as a path, which the model reads with the tools it
-     * already has — cheaper than pushing a whole file through the conversation.
+     * Attachments are processed one by one so a bad file does not discard a
+     * whole multi-select. Images stay available to the vision model as base64,
+     * and are also persisted in the workspace so the user can open them again
+     * from the finished chat bubble.
      */
-    fun attach(context: android.content.Context, uri: android.net.Uri) = task {
-        val resolver = context.contentResolver
-        val name = resolver.query(uri, null, null, null, null)?.use { cursor ->
+    fun attach(context: android.content.Context, uri: android.net.Uri) = attachBatch(context, listOf(uri))
+    fun attachBatch(context: android.content.Context, uris: List<android.net.Uri>) = task {
+        if (uris.isEmpty()) return@task
+        if (state.value.selected == null) return@task error(tr("请先选择工作区"))
+        val failures = ArrayList<String>()
+        for (uri in uris.distinct().take(12)) {
+            try {
+                val file = prepareAttachment(context, uri)
+                mutable.update { current ->
+                    current.copy(pendingAttachments = current.pendingAttachments + file)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                failures += (resolverName(context, uri) + ": " + (e.message ?: tr("读取失败")))
+            }
+        }
+        if (failures.isNotEmpty()) error(failures.joinToString("\n").take(2000))
+    }
+
+    private fun resolverName(context: android.content.Context, uri: android.net.Uri): String =
+        context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
             val column = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
             if (column >= 0 && cursor.moveToFirst()) cursor.getString(column) else null
         } ?: "file"
+
+    private suspend fun prepareAttachment(context: android.content.Context, uri: android.net.Uri): Attachment {
+        val resolver = context.contentResolver
+        val name = resolverName(context, uri)
         val type = resolver.getType(uri) ?: "application/octet-stream"
         val bytes = withContext(Dispatchers.IO) {
-            runCatching { resolver.openInputStream(uri)?.use { it.readBytes() } }.getOrNull()
-        } ?: return@task error(tr("无法读取这个文件"))
+            resolver.openInputStream(uri)?.use { it.readBytes() }
+        } ?: throw IllegalStateException(tr("无法读取这个文件"))
         if (type.startsWith("image/")) {
-            val encoded = withContext(Dispatchers.IO) { compressImage(bytes) } ?: return@task error(tr("无法读取这张图片"))
-            mutable.update { it.copy(pendingAttachments = it.pendingAttachments.filterNot { file -> file.name == name } + Attachment(name, "image/jpeg", encoded)) }
-            return@task
+            val compressed = withContext(Dispatchers.IO) { compressImage(bytes) }
+                ?: throw IllegalStateException(tr("无法读取这张图片"))
+            val encoded = android.util.Base64.encodeToString(compressed, android.util.Base64.NO_WRAP)
+            val workspace = state.value.selected?.path ?: throw IllegalStateException(tr("请先选择工作区"))
+            val stored = withContext(Dispatchers.IO) {
+                api.call("attach", "POST", JSONObject().put("workspacePath", workspace).put("name", name)
+                    .put("data", encoded))
+            }
+            return Attachment(name, "image/jpeg", encoded, stored.string("path"))
         }
-        val workspace = state.value.selected?.path ?: return@task error(tr("请先选择工作区"))
+        val workspace = state.value.selected?.path ?: throw IllegalStateException(tr("请先选择工作区"))
         val stored = withContext(Dispatchers.IO) {
             api.call("attach", "POST", JSONObject().put("workspacePath", workspace).put("name", name)
                 .put("data", android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)))
         }
-        mutable.update { it.copy(pendingAttachments = it.pendingAttachments.filterNot { file -> file.name == name } + Attachment(name, type, path = stored.string("path"))) }
+        return Attachment(name, type, path = stored.string("path"))
     }
     /** Long edge 1600px and quality stepped down until it fits comfortably in one request. */
-    private fun compressImage(bytes: ByteArray): String? = runCatching {
+    private fun compressImage(bytes: ByteArray): ByteArray? = runCatching {
         val bitmap = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
         val ratio = minOf(1f, 1600f / maxOf(bitmap.width, bitmap.height))
         val scaled = if (ratio < 1f) android.graphics.Bitmap.createScaledBitmap(bitmap,
@@ -253,7 +404,7 @@ class PocketModel(application: Application) : AndroidViewModel(application) {
         do { out.reset(); scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, quality, out); quality -= 15 } while (out.size() > 1_200_000 && quality >= 40)
         if (scaled !== bitmap) scaled.recycle()
         bitmap.recycle()
-        android.util.Base64.encodeToString(out.toByteArray(), android.util.Base64.NO_WRAP)
+        out.toByteArray()
     }.getOrNull()
     /**
      * Where each transcript was left. The list state lives in the composition, so
@@ -593,18 +744,21 @@ class PocketModel(application: Application) : AndroidViewModel(application) {
      * Open one file. Text comes back inline; images, PDFs and archives are
      * streamed to the app cache, because rendering them needs a real file.
      */
-    fun openFile(entry: FileEntry) = task {
+    fun openFile(entry: FileEntry) = openPath(entry.path, entry.name)
+    /** Open an attachment stored in the chat workspace using the normal viewer. */
+    fun openAttachment(path: String, name: String = "") = openPath(path, name)
+    private fun openPath(path: String, name: String) = task {
         val workspace = state.value.selected ?: return@task
         val info = withContext(Dispatchers.IO) {
-            api.call("file", query = mapOf("workspaceId" to workspace.id, "path" to entry.path))
+            api.call("file", query = mapOf("workspaceId" to workspace.id, "path" to path))
         }
         val kind = info.string("kind", "binary")
         var cache: java.io.File? = null
         if (kind != "text") {
             val directory = java.io.File(getApplication<Application>().cacheDir, "open").apply { mkdirs() }
-            val target = java.io.File(directory, info.string("name", entry.name))
+            val target = java.io.File(directory, UUID.randomUUID().toString() + "-" + info.string("name", name))
             withContext(Dispatchers.IO) {
-                api.download("raw", mapOf("workspaceId" to workspace.id, "path" to entry.path), target)
+                api.download("raw", mapOf("workspaceId" to workspace.id, "path" to path), target)
             }
             cache = target
         }
@@ -672,6 +826,7 @@ class PocketModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         stopMonitor()
         balancePoll?.cancel()
+        pluginPoll?.cancel()
         super.onCleared()
     }
     /**
@@ -747,29 +902,29 @@ class PocketModel(application: Application) : AndroidViewModel(application) {
         cont.invokeOnCancellation { call.cancel() }
     }
     private suspend fun submitPrompt(prompt: String) {
-        val state = state.value
-        val chat = state.chat ?: return
-        val settings = state.settings
+        val current = state.value
+        val chat = current.chat ?: return
+        val settings = current.settings
         val phone = PhoneControl.grant()
-        val files = state.pendingAttachments
-        // Files already stored in the workspace are named in the message itself.
-        val message = buildString {
-            append(prompt)
-            files.filter { it.path.isNotBlank() }.forEach { append("\n\n附件：").append(it.path) }
+        val files = current.pendingAttachments
+        val attachments = org.json.JSONArray().apply {
+            files.forEach { file -> put(JSONObject().put("name", file.name).put("mimeType", file.mimeType)
+                .put("path", file.path).apply { if (file.data.isNotBlank()) put("data", file.data) }) }
         }
-        val images = org.json.JSONArray().apply {
-            files.filter { it.data.isNotBlank() }.forEach { put(JSONObject().put("data", it.data).put("mimeType", it.mimeType)) }
-        }
+        val agent = current.agentPresets.firstOrNull { it.id == current.activeAgentPresetId }
+            ?: current.agentPresets.firstOrNull()
+        val body = JSONObject().put("prompt", prompt)
+            .put("model", settings.model).put("provider", settings.route).put("apiKey", settings.apiKey)
+            .put("protocol", settings.protocol).put("autoVersion", settings.autoVersion)
+            .put("contextWindow", settings.contextWindow).put("maxTokens", settings.maxTokens)
+            .put("reasoningEffort", settings.reasoningEffort)
+            .put("phone", phone).put("vision", settings.vision)
+            .put("baseUrl", settings.baseUrl).put("allowExecution", true).put("attachments", attachments)
+        if (agent != null) body.put("agentPreset", agent.json())
         val value = withContext(Dispatchers.IO) {
-            api.call("chats/${chat.getString("id")}/prompt", "POST", JSONObject().put("prompt", message)
-                .put("model", settings.model).put("provider", settings.route).put("apiKey", settings.apiKey)
-                .put("protocol", settings.protocol).put("autoVersion", settings.autoVersion)
-                .put("contextWindow", settings.contextWindow).put("maxTokens", settings.maxTokens)
-                .put("reasoningEffort", settings.reasoningEffort)
-                .put("phone", phone).put("vision", settings.vision)
-                .put("baseUrl", settings.baseUrl).put("allowExecution", true).put("attachments", images))
+            api.call("chats/${chat.getString("id")}/prompt", "POST", body)
         }
-        mutable.update { current -> if (accepts(current.chat, value)) current.copy(chat = value) else current }
+        mutable.update { state -> if (accepts(state.chat, value)) state.copy(chat = value) else state }
         // The accessibility service keeps a small overlay in front of whatever app it
         // drives; nothing has to be pulled down to see that DSH is working.
         clearAttachments()
@@ -821,6 +976,17 @@ class PocketModel(application: Application) : AndroidViewModel(application) {
             val items = state.chats.map { if (it.string("id") == id) value else it }
                 .sortedByDescending { it.optBoolean("starred", false) }
             state.copy(chats = items, chat = if (state.chat?.string("id") == id) value else state.chat)
+        }
+    }
+    fun renameChat(chat: JSONObject, title: String) = task {
+        if (title.isBlank()) return@task error(tr("会话名称不能为空"))
+        val id = chat.getString("id")
+        val value = withContext(Dispatchers.IO) {
+            api.call("chats/$id/title", "POST", JSONObject().put("title", title.trim()))
+        }
+        mutable.update { state ->
+            val chats = state.chats.map { if (it.string("id") == id) value else it }
+            state.copy(chats = chats, chat = if (state.chat?.string("id") == id) value else state.chat)
         }
     }
     fun deleteChat(chat: JSONObject) = task {

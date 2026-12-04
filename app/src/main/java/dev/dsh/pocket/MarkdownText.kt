@@ -1,18 +1,23 @@
 package dev.dsh.pocket
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
@@ -24,6 +29,7 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -31,11 +37,10 @@ import androidx.compose.ui.unit.sp
 /**
  * A deliberately small Markdown renderer for chat messages.
  *
- * It covers the constructs that actually occur in a coding assistant's answer:
- * headings, paragraphs, fenced and inline code, emphasis, quotes, lists and rules.
- * It does not try to be CommonMark-complete; unknown syntax is shown literally,
- * which is safer than dropping text. Keeping it in Compose avoids a heavyweight
- * WebView or a parser dependency in a small offline-first APK.
+ * It covers headings, paragraphs, fenced and inline code, emphasis, quotes,
+ * lists, rules and pipe tables (including left/centre/right alignment). Unknown
+ * syntax is shown literally, which is safer than dropping text. Keeping this in
+ * Compose avoids a heavyweight WebView or parser dependency in an offline APK.
  */
 internal sealed interface MarkdownBlock {
     data class Paragraph(val text: String) : MarkdownBlock
@@ -44,13 +49,38 @@ internal sealed interface MarkdownBlock {
     data class Bullet(val items: List<String>) : MarkdownBlock
     data class Ordered(val start: Int, val items: List<String>) : MarkdownBlock
     data class Quote(val text: String) : MarkdownBlock
+    data class Table(val headers: List<String>, val alignments: List<MarkdownAlign>,
+                     val rows: List<List<String>>) : MarkdownBlock
     object Rule : MarkdownBlock
 }
+
+internal enum class MarkdownAlign { LEFT, CENTER, RIGHT }
 
 private val heading = Regex("^(#{1,6})\\s+(.*)$")
 private val bullet = Regex("^\\s*[-*+]\\s+(.*)$")
 private val ordered = Regex("^\\s*(\\d+)[.)]\\s+(.*)$")
 private val rule = Regex("^\\s*([-*_])(?:\\s*\\1){2,}\\s*$")
+private val tableDivider = Regex("^:?-{3,}:?$")
+
+/** Split a pipe-table row, allowing an omitted leading/trailing pipe. */
+private fun tableCells(line: String): List<String>? {
+    val value = line.trim()
+    if (!value.contains('|')) return null
+    val body = value.removePrefix("|").removeSuffix("|")
+    val cells = body.split('|').map { it.trim() }
+    return cells.takeIf { it.isNotEmpty() }
+}
+
+private fun tableAlignments(cells: List<String>): List<MarkdownAlign>? {
+    if (cells.isEmpty() || cells.any { !tableDivider.matches(it) }) return null
+    return cells.map {
+        when {
+            it.startsWith(":") && it.endsWith(":") -> MarkdownAlign.CENTER
+            it.endsWith(":") -> MarkdownAlign.RIGHT
+            else -> MarkdownAlign.LEFT
+        }
+    }
+}
 
 internal fun parseMarkdown(text: String): List<MarkdownBlock> {
     val blocks = ArrayList<MarkdownBlock>()
@@ -90,12 +120,16 @@ internal fun parseMarkdown(text: String): List<MarkdownBlock> {
     fun flushLists() { flushBullets(); flushOrdered() }
     fun flushText() { flushParagraph(); flushQuote(); flushLists() }
 
-    for (raw in text.replace("\r\n", "\n").replace('\r', '\n').split('\n')) {
+    val lines = text.replace("\r\n", "\n").replace('\r', '\n').split('\n')
+    var index = 0
+    while (index < lines.size) {
+        val raw = lines[index]
         if (fence != null) {
             if (raw.trimStart().startsWith(fence!!)) {
                 blocks.add(MarkdownBlock.Code(language, code.toString().trimEnd('\n')))
                 fence = null; code = StringBuilder(); language = ""
             } else code.append(raw).append('\n')
+            index++
             continue
         }
         val line = raw.trimEnd()
@@ -105,25 +139,51 @@ internal fun parseMarkdown(text: String): List<MarkdownBlock> {
             fence = marker
             language = line.trimStart().removePrefix(marker).trim().take(30)
             code = StringBuilder()
+            index++
             continue
         }
-        if (line.isBlank()) { flushText(); continue }
+        if (line.isBlank()) { flushText(); index++; continue }
         val headingMatch = heading.matchEntire(line)
         if (headingMatch != null) {
             flushText()
             blocks.add(MarkdownBlock.Heading(headingMatch.groupValues[1].length, headingMatch.groupValues[2]))
+            index++
             continue
         }
-        if (rule.matches(line)) { flushText(); blocks.add(MarkdownBlock.Rule); continue }
+        if (rule.matches(line)) { flushText(); blocks.add(MarkdownBlock.Rule); index++; continue }
         if (line.trimStart().startsWith(">")) {
             flushParagraph(); flushLists()
             quote.append(line.trimStart().removePrefix(">").trimStart()).append('\n')
+            index++
             continue
         }
+
+        // A table needs a header row followed immediately by a divider row. This
+        // lookahead is why the parser walks lines by index instead of a bare loop.
+        val headerCells = tableCells(line)
+        val dividerCells = if (index + 1 < lines.size) tableCells(lines[index + 1].trimEnd()) else null
+        val alignments = dividerCells?.let(::tableAlignments)
+        if (headerCells != null && alignments != null && headerCells.size == alignments.size) {
+            flushText()
+            val rows = ArrayList<List<String>>()
+            index += 2
+            while (index < lines.size) {
+                val candidate = lines[index].trimEnd()
+                if (candidate.isBlank()) break
+                val cells = tableCells(candidate) ?: break
+                if (tableAlignments(cells) != null) break
+                rows.add((0 until headerCells.size).map { cells.getOrElse(it) { "" } })
+                index++
+            }
+            blocks.add(MarkdownBlock.Table(headerCells, alignments, rows))
+            continue
+        }
+
         val bulletMatch = bullet.matchEntire(line)
         if (bulletMatch != null) {
             flushParagraph(); flushQuote(); flushOrdered()
             bullets.add(bulletMatch.groupValues[1])
+            index++
             continue
         }
         val orderedMatch = ordered.matchEntire(line)
@@ -131,11 +191,13 @@ internal fun parseMarkdown(text: String): List<MarkdownBlock> {
             flushParagraph(); flushQuote(); flushBullets()
             if (numbered.isEmpty()) orderedStart = orderedMatch.groupValues[1].toIntOrNull() ?: 1
             numbered.add(orderedMatch.groupValues[2])
+            index++
             continue
         }
         flushQuote(); flushLists()
         if (paragraph.isNotEmpty()) paragraph.append('\n')
         paragraph.append(line.trim())
+        index++
     }
     if (fence != null) blocks.add(MarkdownBlock.Code(language, code.toString().trimEnd('\n')))
     flushText()
@@ -161,7 +223,7 @@ fun MarkdownText(
                     color = if (color == Color.Unspecified) MaterialTheme.colorScheme.onSurface else color)
                 is MarkdownBlock.Code -> CodeBlock(block.language, block.text)
                 is MarkdownBlock.Quote -> Row(Modifier.fillMaxWidth()) {
-                    androidx.compose.foundation.layout.Box(Modifier
+                    Box(Modifier
                         .padding(end = 10.dp)
                         .width(3.dp)
                         .height(if (block.text.contains('\n')) 48.dp else 22.dp)
@@ -172,17 +234,20 @@ fun MarkdownText(
                 }
                 is MarkdownBlock.Bullet -> ListBlock(block.items, false, 0, style, color)
                 is MarkdownBlock.Ordered -> ListBlock(block.items, true, block.start, style, color)
-                MarkdownBlock.Rule -> androidx.compose.material3.HorizontalDivider(color = Color(0xFFE2E8F0))
+                is MarkdownBlock.Table -> MarkdownTable(block, style, color)
+                MarkdownBlock.Rule -> HorizontalDivider(color = Color(0xFFE2E8F0))
             }
         }
     }
 }
 
 @Composable
-private fun InlineMarkdown(text: String, style: TextStyle, color: Color) {
+private fun InlineMarkdown(text: String, style: TextStyle, color: Color,
+                           modifier: Modifier = Modifier) {
     val annotated = inlineMarkdown(text, style)
-    SelectionContainer {
-        Text(annotated, style = style, color = if (color == Color.Unspecified) MaterialTheme.colorScheme.onSurface else color)
+    SelectionContainer(modifier) {
+        Text(annotated, style = style,
+            color = if (color == Color.Unspecified) MaterialTheme.colorScheme.onSurface else color)
     }
 }
 
@@ -193,9 +258,47 @@ private fun ListBlock(items: List<String>, ordered: Boolean, start: Int, style: 
             Row(Modifier.fillMaxWidth()) {
                 Text(if (ordered) (start + index).toString() + "." else "•",
                     style = style, color = Color(0xFF64748B), modifier = Modifier.padding(end = 8.dp))
-                androidx.compose.foundation.layout.Box(Modifier.weight(1f)) {
+                Box(Modifier.weight(1f)) {
                     InlineMarkdown(item, style, color)
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MarkdownTable(table: MarkdownBlock.Table, style: TextStyle, color: Color) {
+    // Cell-level scrolling keeps a wide table readable without making the whole
+    // transcript horizontally scrollable.
+    Box(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
+        Column(Modifier.widthIn(min = 280.dp)) {
+            TableRow(table.headers, table.alignments, style, color, header = true)
+            table.rows.forEach { row ->
+                TableRow(row, table.alignments, style, color, header = false)
+            }
+        }
+    }
+}
+
+@Composable
+private fun TableRow(cells: List<String>, alignments: List<MarkdownAlign>, style: TextStyle,
+                     color: Color, header: Boolean) {
+    Row(Modifier.fillMaxWidth()) {
+        cells.forEachIndexed { index, cell ->
+            val alignment = when (alignments.getOrElse(index) { MarkdownAlign.LEFT }) {
+                MarkdownAlign.LEFT -> TextAlign.Start
+                MarkdownAlign.CENTER -> TextAlign.Center
+                MarkdownAlign.RIGHT -> TextAlign.End
+            }
+            Surface(color = if (header) Color(0xFFF1F5F9) else Color.White,
+                border = BorderStroke(0.5.dp, Color(0xFFE2E8F0)),
+                modifier = Modifier.widthIn(min = 110.dp, max = 260.dp)) {
+                InlineMarkdown(
+                    if (header) "**" + cell + "**" else cell,
+                    style.copy(textAlign = alignment),
+                    color,
+                    Modifier.fillMaxWidth().padding(8.dp),
+                )
             }
         }
     }

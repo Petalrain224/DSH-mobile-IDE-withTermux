@@ -15,7 +15,9 @@ async function setup(t) {
   projects.forEach(dir => fs.mkdirSync(dir));
   const token = 'test-connection-secret-'.repeat(3);
   const bridge = createBridge({ stateDir: path.join(root, 'private'), token,
-    dshOptions: { dshBin: process.execPath, command: [process.execPath, fileURLToPath(new URL('./fixtures/sdk-runtime.mjs', import.meta.url))], timeoutMs: 2000 } });
+    dshOptions: { dshBin: process.execPath,
+      command: [process.execPath, fileURLToPath(new URL('./fixtures/sdk-runtime.mjs', import.meta.url))],
+      pluginCommand: [process.execPath, '-e', 'process.exit(0)'], timeoutMs: 2000 } });
   bridge.server.listen(0, '127.0.0.1');
   await once(bridge.server, 'listening');
   const base = `http://127.0.0.1:${bridge.server.address().port}/v1/`;
@@ -578,4 +580,97 @@ test('official feature switches are available over the local API', async t => {
   assert.equal(toggled.status, 200);
   assert.equal(toggled.body.items.find(feature => feature.id === 'web').enabled, true);
   assert.equal((await request(`features`, { method: 'POST', body: { id: 'unknown', enabled: true } })).status, 404);
+});
+
+
+test('attachment metadata survives persistence and reaches the engine prompt', async t => {
+  const { request, projects, bridge, stateDir } = await setup(t);
+  const workspace = (await request('workspaces', { method: 'POST', body: { path: projects[0] } })).body;
+  const chat = (await request('chats', { method: 'POST', body: { workspaceId: workspace.id } })).body;
+  const first = await request('attach', { method: 'POST', body: {
+    workspacePath: workspace.path, name: 'note.txt', data: Buffer.from('hello').toString('base64') } });
+  const second = await request('attach', { method: 'POST', body: {
+    workspacePath: workspace.path, name: 'note.txt', data: Buffer.from('second').toString('base64') } });
+  assert.notEqual(first.body.path, second.body.path, 'same-named attachments must not overwrite each other');
+  const attachments = [
+    { name: 'note.txt', mimeType: 'text/plain', path: first.body.path },
+    { name: 'second.txt', mimeType: 'text/plain', path: second.body.path },
+  ];
+  await request(`chats/${chat.id}/prompt`, { method: 'POST', body: {
+    prompt: 'read attachments', model: 'test', allowExecution: true, attachments } });
+  const complete = await waitChat(request, chat.id, value => value.status !== 'running');
+  assert.equal(complete.status, 'ready', complete.error);
+  assert.deepEqual(complete.messages[0].attachments.map(a => a.path), attachments.map(a => a.path));
+  assert.match(complete.messages.at(-1).text, /note\.txt/);
+  assert.match(complete.messages.at(-1).text, /second\.txt/);
+  const reloaded = new DshSessions(stateDir, {});
+  assert.deepEqual(reloaded.get(chat.id).messages[0].attachments.map(a => a.path), attachments.map(a => a.path));
+});
+
+test('conversation rename is durable and the first prompt does not overwrite it', async t => {
+  const { request, projects, stateDir } = await setup(t);
+  const workspace = (await request('workspaces', { method: 'POST', body: { path: projects[0] } })).body;
+  const chat = (await request('chats', { method: 'POST', body: { workspaceId: workspace.id } })).body;
+  const renamed = await request(`chats/${chat.id}/title`, { method: 'POST', body: { title: 'My named chat' } });
+  assert.equal(renamed.status, 200);
+  assert.equal(renamed.body.title, 'My named chat');
+  await request(`chats/${chat.id}/prompt`, { method: 'POST', body: {
+    prompt: 'this must not become the title', model: 'test', allowExecution: true } });
+  const complete = await waitChat(request, chat.id, value => value.status !== 'running');
+  assert.equal(complete.title, 'My named chat');
+  const reloaded = new DshSessions(stateDir, {});
+  assert.equal(reloaded.get(chat.id).titleEdited, true);
+});
+
+test('engine mode API validates, persists and refuses a running turn', async t => {
+  const { request, bridge, stateDir } = await setup(t);
+  const initial = await request('engine/mode');
+  assert.equal(initial.status, 200);
+  assert.equal(initial.body.profile, 'sdk-minimal');
+  assert.equal((await request('engine/mode', { method: 'POST', body: { mode: 'nope' } })).status, 400);
+  const changed = await request('engine/mode', { method: 'POST', body: { mode: 'sdk' } });
+  assert.equal(changed.status, 200);
+  assert.equal(changed.body.profile, 'sdk');
+  assert.equal(fs.readFileSync(path.join(stateDir, 'engine-mode.json'), 'utf8').includes('sdk'), true);
+  const item = { id: 'busy', status: 'running', workspaceId: 'w', cwd: '/tmp', messages: [], events: [],
+    seq: 0, process: null, pending: new Map(), listeners: new Set(), generation: 0 };
+  bridge.chats.sessions.set(item.id, item);
+  assert.equal((await request('engine/mode', { method: 'POST', body: { mode: 'sdk-minimal' } })).status, 409);
+  bridge.chats.sessions.delete(item.id);
+});
+
+test('plugin inventory and asynchronous install jobs are exposed', async t => {
+  const { request, stateDir } = await setup(t);
+  const profile = path.join(stateDir, 'dsh-home', 'profiles', 'sdk-minimal');
+  fs.mkdirSync(profile, { recursive: true });
+  fs.writeFileSync(path.join(profile, 'package.json'), JSON.stringify({ dependencies: {
+    '@deepseek-ai/official-plugin': '1.0.0', 'community-plugin': '^2.0.0' } }));
+  const inventory = await request('plugins');
+  assert.equal(inventory.status, 200);
+  assert.equal(inventory.body.items.length, 2);
+  assert.equal(inventory.body.items.find(item => item.name === '@deepseek-ai/official-plugin').source, 'official');
+  assert.equal((await request('plugins/install', { method: 'POST', body: { spec: 'bad spec!' } })).status, 400);
+  const started = await request('plugins/install', { method: 'POST', body: { spec: 'community-plugin@3.1.0' } });
+  assert.equal(started.status, 200);
+  let job = started.body;
+  for (let i = 0; i < 100 && job.status === 'running'; i++) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+    job = (await request(`plugins/install/${job.id}`)).body;
+  }
+  assert.equal(job.status, 'succeeded');
+  assert.equal((await request('plugins/install/missing')).status, 404);
+});
+
+test('tool result exit codes are retained for command grouping and failure styling', async t => {
+  const { bridge, projects } = await setup(t);
+  const chat = bridge.chats.create({ id: 'workspace', path: projects[0] });
+  const item = bridge.chats.get(chat.id);
+  item.status = 'running';
+  item.receipt = 'receipt';
+  item.consumed = true;
+  bridge.chats.notification(item, { method: 'session.event', params: { sessionId: chat.id,
+    event: { type: 'tool/result', data: { toolCallId: 'call-1', message: { content: [
+      { type: 'text', text: 'failed' }] }, exitCode: 7 } } } });
+  const result = item.events.find(event => event.type === 'tool/result');
+  assert.equal(result.data.exitCode, 7);
 });

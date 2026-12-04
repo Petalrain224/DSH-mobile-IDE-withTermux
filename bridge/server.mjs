@@ -108,9 +108,9 @@ export function createBridge({ stateDir, token, dshOptions = {} }) {
       else if (method === 'POST' && parts[1] === 'attach') result = attachFile(body);
       else if (method === 'GET' && parts[1] === 'engine' && parts[2] === 'mode') result = chats.engineStatus();
       else if (method === 'POST' && parts[1] === 'engine' && parts[2] === 'mode') result = chats.setEngineMode(body.mode);
-      else if (method === 'GET' && parts[1] === 'plugins') result = plugins.inventory();
-      else if (method === 'POST' && parts[1] === 'plugins' && parts[2] === 'install') result = plugins.install(body.spec);
       else if (method === 'GET' && parts[1] === 'plugins' && parts[2] === 'install' && parts[3]) result = plugins.job(parts[3]);
+      else if (method === 'GET' && parts[1] === 'plugins' && !parts[2]) result = plugins.inventory();
+      else if (method === 'POST' && parts[1] === 'plugins' && parts[2] === 'install') result = plugins.install(body.spec);
       else if (method === 'GET' && parts[1] === 'shortcuts') result = { items: await workspaces.shortcuts((url.searchParams.get('external') || '').split('\n')) };
       else if (method === 'POST' && parts[1] === 'workspace-check') result = await workspaces.validate(body.path);
       else if (method === 'GET' && parts[1] === 'browse') result = await workspaces.browse(url.searchParams.get('path') || undefined, url.searchParams.get('dirs') === 'true');

@@ -267,7 +267,8 @@ export class DshSessions {
   }
   snapshot(item) {
     const { id, workspaceId, cwd, title, messages, events, seq, status, revision, createdAt, error, starred, metrics, engineSessionId } = item;
-    return { id, workspaceId, cwd, title, messages, events, seq, status, revision, createdAt, error, starred: starred === true, metrics, engineSessionId };
+    return { id, workspaceId, cwd, title, titleEdited: item.titleEdited === true, messages, events, seq, status,
+      revision, createdAt, error, starred: starred === true, metrics, engineSessionId };
   }
   list(workspaceId) {
     return [...this.sessions.values()].filter(s => !workspaceId || s.workspaceId === workspaceId)
@@ -542,11 +543,13 @@ export class DshSessions {
         // does when a picture is pasted into the prompt. Anything else is refused here
         // rather than handed to the engine as an unreadable block.
         const attachmentFiles = Array.isArray(body.attachments) ? body.attachments.slice(0, 12) : [];
-        const filePaths = attachmentFiles.map(file => typeof file?.path === 'string' ? file.path : '')
-          .filter(Boolean);
+        const attachmentRefs = attachmentFiles
+          .filter(file => typeof file?.path === 'string' && file.path)
+          .map(file => ({ name: String(file?.name || 'file'), path: file.path }));
         const basePrompt = item.replayContext ? item.replayContext + '\n\n---\n用户的新消息：\n' + body.prompt : body.prompt;
-        const enginePrompt = filePaths.length
-          ? basePrompt + '\n\n附件（可读取）：\n' + filePaths.map(file => '- ' + file).join('\n')
+        const enginePrompt = attachmentRefs.length
+          ? basePrompt + '\n\n附件（可读取，格式为 显示名称: 路径）：\n' +
+            attachmentRefs.map(file => '- ' + file.name + ': ' + file.path).join('\n')
           : basePrompt;
         const blocks = [{ type: 'text', text: enginePrompt }];
         for (const file of attachmentFiles) {

@@ -78,6 +78,7 @@ fun PhoneControlPane() {
 /** Sits with the model and reasoning controls rather than taking a row of its own. */
 @Composable
 fun PhoneChatControl(running: Boolean) {
+    val colors = LocalPocketColors.current
     val enabled by PhoneControl.enabled.collectAsState()
     val connected by PhoneControl.connected.collectAsState()
     Row(verticalAlignment = Alignment.CenterVertically) {

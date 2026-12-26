@@ -93,6 +93,29 @@ function recordVersion(message, reason = 'current') {
   message.versions = versions;
 }
 
+/**
+ * Keep an immutable assistant snapshot in the conversation history. An
+ * interrupted answer can therefore be recovered even after it is continued or
+ * the branch is edited. Completing a continue must be idempotent: the same
+ * partial snapshot is archived once, not once per state transition.
+ */
+function archiveAssistantVersion(item, message, reason) {
+  recordVersion(message, reason);
+  const versions = Array.isArray(message.versions) ? message.versions : [];
+  const snapshot = messageVersion(message, versions.length || 1, reason);
+  item.history = Array.isArray(item.history) ? item.history : [];
+  const duplicate = item.history.some(entry =>
+    entry?.kind === 'assistant-version' && entry.messageId === message.id &&
+    entry.previous?.text === snapshot.text && entry.previous?.status === snapshot.status);
+  if (!duplicate) {
+    item.history.push({
+      id: crypto.randomUUID(), kind: 'assistant-version', time: Date.now(),
+      messageId: message.id, reason, previous: snapshot,
+    });
+    if (item.history.length > 200) item.history.splice(0, item.history.length - 200);
+  }
+}
+
 export class DshSessions {
   constructor(stateDir, options = {}) {
     this.stateDir = stateDir;
@@ -559,7 +582,7 @@ export class DshSessions {
     if (!message || !String(message.text || '').trim()) return;
     message.status = status;
     message.finishReason = reason;
-    recordVersion(message, reason);
+    archiveAssistantVersion(item, message, reason);
   }
   notification(item, frame) {
     const params = frame.params;
@@ -764,13 +787,7 @@ export class DshSessions {
     if (!settings.apiKey && !this.options.command) throw new ApiError(400, t('请在环境页保存 API Key'));
     last.status = last.status || 'interrupted';
     last.finishReason = last.finishReason || 'interrupted';
-    recordVersion(last, 'before-continue');
-    item.history = Array.isArray(item.history) ? item.history : [];
-    item.history.push({
-      id: crypto.randomUUID(), kind: 'assistant-version', time: Date.now(),
-      messageId: last.id, previous: messageVersion(last, (last.versions?.length || 0), 'before-continue'),
-    });
-    if (item.history.length > 200) item.history.splice(0, item.history.length - 200);
+    archiveAssistantVersion(item, last, 'before-continue');
     const continuation = '请从你上一条被中断的输出结尾处继续生成，不要重复已经输出的内容。';
     return this.prompt(id, { ...body, prompt: continuation, allowExecution: true,
       attachments: [], continueOf: last.id });

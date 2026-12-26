@@ -302,9 +302,9 @@ test('model limits reach the provider patch and reject junk', async t => {
     { contextWindowMode: 'manual', contextWindow: 1048576, maxTokens: 64000 });
   assert.deepEqual(modelLimits({ protocol: 'deepseek-messages', contextWindowMode: 'auto' }),
     { contextWindowMode: 'auto', contextWindow: 1000000, maxTokens: 8192 });
-  // Out-of-range and junk input falls back rather than reaching the engine.
+  // Manual numeric values are clamped to the engine's safe bounds; junk falls back.
   assert.deepEqual(modelLimits({ contextWindowMode: 'manual', contextWindow: 10, maxTokens: 'abc' }),
-    { contextWindowMode: 'manual', contextWindow: 131072, maxTokens: 8192 });
+    { contextWindowMode: 'manual', contextWindow: 4096, maxTokens: 8192 });
   assert.deepEqual(modelLimits({ contextWindowMode: 'manual', contextWindow: 99_999_999, maxTokens: 999_999 }),
     { contextWindowMode: 'manual', contextWindow: 4194304, maxTokens: 131072 });
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pocket-patch-'));

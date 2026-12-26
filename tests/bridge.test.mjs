@@ -297,13 +297,18 @@ test('a corrupt state file is quarantined instead of blocking startup', async t 
 test('model limits reach the provider patch and reject junk', async t => {
   const { projects } = await setup(t);
   const { modelLimits } = await import('../bridge/providers.mjs');
-  assert.deepEqual(modelLimits({}), { contextWindow: 131072, maxTokens: 8192 });
-  assert.deepEqual(modelLimits({ contextWindow: '1048576', maxTokens: '64000' }), { contextWindow: 1048576, maxTokens: 64000 });
+  assert.deepEqual(modelLimits({}), { contextWindowMode: 'auto', contextWindow: 131072, maxTokens: 8192 });
+  assert.deepEqual(modelLimits({ contextWindowMode: 'manual', contextWindow: '1048576', maxTokens: '64000' }),
+    { contextWindowMode: 'manual', contextWindow: 1048576, maxTokens: 64000 });
+  assert.deepEqual(modelLimits({ protocol: 'deepseek-messages', contextWindowMode: 'auto' }),
+    { contextWindowMode: 'auto', contextWindow: 1000000, maxTokens: 8192 });
   // Out-of-range and junk input falls back rather than reaching the engine.
-  assert.deepEqual(modelLimits({ contextWindow: 10, maxTokens: 'abc' }), { contextWindow: 131072, maxTokens: 8192 });
-  assert.deepEqual(modelLimits({ contextWindow: 99_999_999, maxTokens: 999_999 }), { contextWindow: 4194304, maxTokens: 131072 });
+  assert.deepEqual(modelLimits({ contextWindowMode: 'manual', contextWindow: 10, maxTokens: 'abc' }),
+    { contextWindowMode: 'manual', contextWindow: 131072, maxTokens: 8192 });
+  assert.deepEqual(modelLimits({ contextWindowMode: 'manual', contextWindow: 99_999_999, maxTokens: 999_999 }),
+    { contextWindowMode: 'manual', contextWindow: 4194304, maxTokens: 131072 });
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pocket-patch-'));
-  const settings = { ...connectionSettings({ model: 'test', protocol: 'openai-chat', baseUrl: 'https://api.example.com/v1', apiKey: 'k', contextWindow: 1000000, maxTokens: 32000 }) };
+  const settings = { ...connectionSettings({ model: 'test', protocol: 'openai-chat', baseUrl: 'https://api.example.com/v1', apiKey: 'k', contextWindowMode: 'manual', contextWindow: 1000000, maxTokens: 32000 }) };
   const file = writeProviderPatch(dir, 'probe', settings);
   const patch = JSON.parse(fs.readFileSync(file, 'utf8'));
   const models = patch[1].insert[0].config.providers['pocket-openai'].models;
@@ -553,6 +558,26 @@ test('rewind truncates a user turn and the next prompt replays retained history 
   assert.match(complete.messages[3].text, /DSH：cwd=.*first/);
   assert.match(complete.messages[3].text, /用户的新消息：\nedited$/);
   assert.equal(item.replayContext, '', 'replay context is consumed by one prompt only');
+});
+
+test('an interrupted answer can be continued without losing its partial version', async t => {
+  const { request, projects } = await setup(t);
+  const workspace = (await request('workspaces', { method: 'POST', body: { path: projects[0] } })).body;
+  const chat = (await request('chats', { method: 'POST', body: { workspaceId: workspace.id } })).body;
+  const payload = { prompt: 'partial', model: 'test', allowExecution: true };
+  await request(`chats/${chat.id}/prompt`, { method: 'POST', body: payload });
+  const partial = await waitChat(request, chat.id, value => value.status === 'ready');
+  const answer = partial.messages.at(-1);
+  assert.equal(answer.role, 'assistant');
+  assert.equal(answer.status, 'max-tokens');
+  assert.ok(answer.versions.length >= 1);
+  assert.ok(partial.history.some(item => item.kind === 'assistant-version'));
+  const next = await request(`chats/${chat.id}/continue`, { method: 'POST', body: {
+    model: 'test', allowExecution: true } });
+  assert.equal(next.status, 200);
+  const complete = await waitChat(request, chat.id, value => value.status === 'ready');
+  assert.match(complete.messages.at(-1).text, /continued answer/);
+  assert.equal(complete.messages.at(-1).status, 'complete');
 });
 
 test('rewind rejects a running chat and does not alter its transcript', async t => {

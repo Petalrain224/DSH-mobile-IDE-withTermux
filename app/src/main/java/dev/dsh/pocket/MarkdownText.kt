@@ -212,10 +212,11 @@ fun MarkdownText(
     style: TextStyle = MaterialTheme.typography.bodyLarge,
 ) {
     val blocks = parseMarkdown(text)
+    val colors = LocalPocketColors.current
     Column(modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
         blocks.forEach { block ->
             when (block) {
-                is MarkdownBlock.Paragraph -> InlineMarkdown(block.text, style, color)
+                is MarkdownBlock.Paragraph -> InlineMarkdown(block.text, style, color, colors)
                 is MarkdownBlock.Heading -> Text(
                     inlineMarkdown(block.text, style.copy(
                         fontSize = when (block.level) { 1 -> 24.sp; 2 -> 21.sp; 3 -> 18.sp; else -> 16.sp },
@@ -227,15 +228,16 @@ fun MarkdownText(
                         .padding(end = 10.dp)
                         .width(3.dp)
                         .height(if (block.text.contains('\n')) 48.dp else 22.dp)
-                        .background(Color(0xFFCBD5E1), RoundedCornerShape(2.dp)))
+                        .background(colors.quoteBar, RoundedCornerShape(2.dp)))
                     Column(Modifier.weight(1f)) {
-                        InlineMarkdown(block.text, style.copy(fontStyle = FontStyle.Italic), Color(0xFF64748B))
+                        InlineMarkdown(block.text, style.copy(fontStyle = FontStyle.Italic),
+                            colors.textSecondary, colors)
                     }
                 }
-                is MarkdownBlock.Bullet -> ListBlock(block.items, false, 0, style, color)
-                is MarkdownBlock.Ordered -> ListBlock(block.items, true, block.start, style, color)
-                is MarkdownBlock.Table -> MarkdownTable(block, style, color)
-                MarkdownBlock.Rule -> HorizontalDivider(color = Color(0xFFE2E8F0))
+                is MarkdownBlock.Bullet -> ListBlock(block.items, false, 0, style, color, colors)
+                is MarkdownBlock.Ordered -> ListBlock(block.items, true, block.start, style, color, colors)
+                is MarkdownBlock.Table -> MarkdownTable(block, style, color, colors)
+                MarkdownBlock.Rule -> HorizontalDivider(color = colors.divider)
             }
         }
     }
@@ -243,8 +245,8 @@ fun MarkdownText(
 
 @Composable
 private fun InlineMarkdown(text: String, style: TextStyle, color: Color,
-                           modifier: Modifier = Modifier) {
-    val annotated = inlineMarkdown(text, style)
+                           colors: PocketColors, modifier: Modifier = Modifier) {
+    val annotated = inlineMarkdown(text, style, colors)
     SelectionContainer(modifier) {
         Text(annotated, style = style,
             color = if (color == Color.Unspecified) MaterialTheme.colorScheme.onSurface else color)
@@ -252,14 +254,15 @@ private fun InlineMarkdown(text: String, style: TextStyle, color: Color,
 }
 
 @Composable
-private fun ListBlock(items: List<String>, ordered: Boolean, start: Int, style: TextStyle, color: Color) {
+private fun ListBlock(items: List<String>, ordered: Boolean, start: Int, style: TextStyle,
+                      color: Color, colors: PocketColors) {
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         items.forEachIndexed { index, item ->
             Row(Modifier.fillMaxWidth()) {
                 Text(if (ordered) (start + index).toString() + "." else "•",
-                    style = style, color = Color(0xFF64748B), modifier = Modifier.padding(end = 8.dp))
+                    style = style, color = colors.textSecondary, modifier = Modifier.padding(end = 8.dp))
                 Box(Modifier.weight(1f)) {
-                    InlineMarkdown(item, style, color)
+                    InlineMarkdown(item, style, color, colors)
                 }
             }
         }
@@ -267,14 +270,14 @@ private fun ListBlock(items: List<String>, ordered: Boolean, start: Int, style: 
 }
 
 @Composable
-private fun MarkdownTable(table: MarkdownBlock.Table, style: TextStyle, color: Color) {
+private fun MarkdownTable(table: MarkdownBlock.Table, style: TextStyle, color: Color, colors: PocketColors) {
     // Cell-level scrolling keeps a wide table readable without making the whole
     // transcript horizontally scrollable.
     Box(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
         Column(Modifier.widthIn(min = 280.dp)) {
-            TableRow(table.headers, table.alignments, style, color, header = true)
+            TableRow(table.headers, table.alignments, style, color, colors, header = true)
             table.rows.forEach { row ->
-                TableRow(row, table.alignments, style, color, header = false)
+                TableRow(row, table.alignments, style, color, colors, header = false)
             }
         }
     }
@@ -282,7 +285,7 @@ private fun MarkdownTable(table: MarkdownBlock.Table, style: TextStyle, color: C
 
 @Composable
 private fun TableRow(cells: List<String>, alignments: List<MarkdownAlign>, style: TextStyle,
-                     color: Color, header: Boolean) {
+                     color: Color, colors: PocketColors, header: Boolean) {
     Row(Modifier.fillMaxWidth()) {
         cells.forEachIndexed { index, cell ->
             val alignment = when (alignments.getOrElse(index) { MarkdownAlign.LEFT }) {
@@ -290,13 +293,14 @@ private fun TableRow(cells: List<String>, alignments: List<MarkdownAlign>, style
                 MarkdownAlign.CENTER -> TextAlign.Center
                 MarkdownAlign.RIGHT -> TextAlign.End
             }
-            Surface(color = if (header) Color(0xFFF1F5F9) else Color.White,
-                border = BorderStroke(0.5.dp, Color(0xFFE2E8F0)),
+            Surface(color = if (header) colors.tableHeader else colors.tableCell,
+                border = BorderStroke(0.5.dp, colors.tableBorder),
                 modifier = Modifier.widthIn(min = 110.dp, max = 260.dp)) {
                 InlineMarkdown(
                     if (header) "**" + cell + "**" else cell,
                     style.copy(textAlign = alignment),
                     color,
+                    colors,
                     Modifier.fillMaxWidth().padding(8.dp),
                 )
             }
@@ -306,25 +310,27 @@ private fun TableRow(cells: List<String>, alignments: List<MarkdownAlign>, style
 
 @Composable
 private fun CodeBlock(language: String, text: String) {
-    Column(Modifier.fillMaxWidth().background(Color(0xFF0F172A), RoundedCornerShape(10.dp)).padding(10.dp)) {
-        if (language.isNotBlank()) Text(language, color = Color(0xFF94A3B8),
+    val colors = LocalPocketColors.current
+    Column(Modifier.fillMaxWidth().background(colors.codeBackground, RoundedCornerShape(10.dp)).padding(10.dp)) {
+        if (language.isNotBlank()) Text(language, color = colors.codeMuted,
             style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(bottom = 6.dp))
         SelectionContainer {
-            Text(text, color = Color(0xFFE2E8F0), fontFamily = FontFamily.Monospace,
+            Text(text, color = colors.codeText, fontFamily = FontFamily.Monospace,
                 style = MaterialTheme.typography.bodySmall,
                 modifier = Modifier.horizontalScroll(rememberScrollState()))
         }
     }
 }
 
-internal fun inlineMarkdown(text: String, base: TextStyle): AnnotatedString = buildAnnotatedString {
+internal fun inlineMarkdown(text: String, base: TextStyle,
+                            colors: PocketColors = LightPocketColors): AnnotatedString = buildAnnotatedString {
     pushStyle(base.toSpanStyle())
-    appendMarkdown(this, text)
+    appendMarkdown(this, text, colors)
     pop()
 }
 
 /** Parses the inline subset recursively; unmatched delimiters remain literal text. */
-private fun appendMarkdown(builder: AnnotatedString.Builder, text: String) {
+private fun appendMarkdown(builder: AnnotatedString.Builder, text: String, colors: PocketColors) {
     var i = 0
     while (i < text.length) {
         if (text[i] == '\\' && i + 1 < text.length) {
@@ -333,7 +339,7 @@ private fun appendMarkdown(builder: AnnotatedString.Builder, text: String) {
         if (text.startsWith("`", i)) {
             val end = text.indexOf('`', i + 1)
             if (end > i + 1) {
-                builder.pushStyle(SpanStyle(background = Color(0xFFF1F5F9), fontFamily = FontFamily.Monospace))
+                builder.pushStyle(SpanStyle(background = colors.inlineCodeBg, fontFamily = FontFamily.Monospace))
                 builder.append(text.substring(i + 1, end))
                 builder.pop(); i = end + 1; continue
             }
@@ -343,7 +349,7 @@ private fun appendMarkdown(builder: AnnotatedString.Builder, text: String) {
             val end = text.indexOf(marker, i + 2)
             if (end > i + 2) {
                 builder.pushStyle(SpanStyle(fontWeight = FontWeight.Bold))
-                appendMarkdown(builder, text.substring(i + 2, end))
+                appendMarkdown(builder, text.substring(i + 2, end), colors)
                 builder.pop(); i = end + 2; continue
             }
         }
@@ -351,7 +357,7 @@ private fun appendMarkdown(builder: AnnotatedString.Builder, text: String) {
             val end = text.indexOf("~~", i + 2)
             if (end > i + 2) {
                 builder.pushStyle(SpanStyle(textDecoration = TextDecoration.LineThrough))
-                appendMarkdown(builder, text.substring(i + 2, end))
+                appendMarkdown(builder, text.substring(i + 2, end), colors)
                 builder.pop(); i = end + 2; continue
             }
         }
@@ -360,7 +366,7 @@ private fun appendMarkdown(builder: AnnotatedString.Builder, text: String) {
             val end = text.indexOf(marker, i + 1)
             if (end > i + 1) {
                 builder.pushStyle(SpanStyle(fontStyle = FontStyle.Italic))
-                appendMarkdown(builder, text.substring(i + 1, end))
+                appendMarkdown(builder, text.substring(i + 1, end), colors)
                 builder.pop(); i = end + 1; continue
             }
         }
@@ -370,7 +376,7 @@ private fun appendMarkdown(builder: AnnotatedString.Builder, text: String) {
                 val end = text.indexOf(')', close + 2)
                 if (end > close + 2) {
                     val url = text.substring(close + 2, end)
-                    builder.pushStyle(SpanStyle(color = Color(0xFF2563EB), textDecoration = TextDecoration.Underline))
+                    builder.pushStyle(SpanStyle(color = colors.primary, textDecoration = TextDecoration.Underline))
                     builder.addStringAnnotation("URL", url, builder.length, builder.length + (close - i - 1))
                     builder.append(text.substring(i + 1, close))
                     builder.pop(); i = end + 1; continue

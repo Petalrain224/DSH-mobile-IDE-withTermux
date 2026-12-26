@@ -12,7 +12,6 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
@@ -68,6 +67,7 @@ fun ChatModelControls(state: PocketState, model: PocketModel, running: Boolean) 
  */
 @Composable
 fun ApiPresetsPane(state: PocketState, model: PocketModel) {
+    val colors = LocalPocketColors.current
     val groups = providerGroups(state.presets)
     var open by remember { mutableStateOf("") }
     var adding by remember { mutableStateOf<String?>(null) }
@@ -80,6 +80,12 @@ fun ApiPresetsPane(state: PocketState, model: PocketModel) {
     var baseUrl by remember { mutableStateOf("") }
     var apiKey by remember { mutableStateOf("") }
     val current = groups.firstOrNull { it.first == open } ?: groups.firstOrNull()
+    var contextWindowMode by remember { mutableStateOf(state.settings.contextWindowMode) }
+    var contextWindowText by remember { mutableStateOf(state.settings.contextWindow.toString()) }
+    LaunchedEffect(state.activePresetId) {
+        contextWindowMode = state.settings.contextWindowMode
+        contextWindowText = state.settings.contextWindow.toString()
+    }
 
     fun startCreate() {
         creating = true; label = ""; baseUrl = ""; apiKey = ""; modelId = ""
@@ -88,6 +94,43 @@ fun ApiPresetsPane(state: PocketState, model: PocketModel) {
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text(tr("模型"), fontWeight = FontWeight.SemiBold)
         ModelBalanceCard(state, model)
+        Surface(shape = RoundedCornerShape(14.dp), color = colors.surfaceMuted,
+            modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(tr("上下文窗口"), style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium)
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    FilterChip(selected = contextWindowMode == "auto", onClick = {
+                        contextWindowMode = "auto"
+                    }, label = { Text(tr("自动识别")) })
+                    FilterChip(selected = contextWindowMode == "manual", onClick = {
+                        contextWindowMode = "manual"
+                    }, label = { Text(tr("手动设置")) })
+                }
+                if (contextWindowMode == "manual") {
+                    OutlinedTextField(contextWindowText, { value ->
+                        contextWindowText = value.filter(Char::isDigit).take(8)
+                    }, label = { Text(tr("最大上下文（tokens）")) }, singleLine = true,
+                        modifier = Modifier.fillMaxWidth())
+                }
+                val preview = state.settings.copy(contextWindowMode = contextWindowMode,
+                    contextWindow = contextWindowText.toIntOrNull() ?: state.settings.contextWindow)
+                Text(tr("当前生效：") + preview.effectiveContextWindow + " tokens",
+                    style = MaterialTheme.typography.labelMedium, color = colors.textSecondary)
+                if (preview.contextWindowNeedsManual) Text(
+                    tr("DeepSeek 官方自动模式默认为 1M；当前端点无法自动查询上下文，请切换为手动设置。"),
+                    style = MaterialTheme.typography.labelSmall, color = colors.warning)
+                TextButton(enabled = contextWindowMode == "auto" ||
+                    (contextWindowText.toIntOrNull()?.let { it in 4096..4194304 } == true), onClick = {
+                    val preset = state.presets.firstOrNull { it.id == state.activePresetId } ?: return@TextButton
+                    val value = if (contextWindowMode == "auto") state.settings.contextWindow
+                        else contextWindowText.toIntOrNull() ?: state.settings.contextWindow
+                    model.savePreset(preset.id, preset.name, state.settings.copy(
+                        contextWindow = value.coerceIn(4096, 4194304),
+                        contextWindowMode = contextWindowMode), preset.group)
+                }) { Text(tr("保存上下文设置")) }
+            }
+        }
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             groups.forEach { (name, items) ->
                 FilterChip(selected = name == current?.first, onClick = { open = name; adding = null },
@@ -96,14 +139,14 @@ fun ApiPresetsPane(state: PocketState, model: PocketModel) {
         }
         if (current != null) {
             val (name, items) = current
-            Surface(shape = RoundedCornerShape(14.dp), color = Color(0xFFF8FAFC), modifier = Modifier.fillMaxWidth()) {
+            Surface(shape = RoundedCornerShape(14.dp), color = colors.surfaceMuted, modifier = Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(horizontal = 8.dp, vertical = 2.dp)) {
                     items.forEach { preset ->
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                             RadioButton(selected = preset.id == state.activePresetId, onClick = { model.selectPreset(preset.id) })
                             Text(preset.settings.model, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
                             IconButton(onClick = { deleting = preset.id }) {
-                                Icon(Icons.Outlined.Delete, tr("删除模型"), tint = Color(0xFF94A3B8))
+                                Icon(Icons.Outlined.Delete, tr("删除模型"), tint = colors.textFaint)
                             }
                         }
                     }
@@ -129,7 +172,7 @@ fun ApiPresetsPane(state: PocketState, model: PocketModel) {
                 // One tap adds; what is already here is not offered again.
                 val offered = state.discovered.filter { found -> items.none { it.settings.model == found } }
                 if (offered.isNotEmpty()) {
-                    Surface(shape = RoundedCornerShape(12.dp), color = Color.White, modifier = Modifier.fillMaxWidth().heightIn(max = 220.dp)) {
+                    Surface(shape = RoundedCornerShape(12.dp), color = colors.surface, modifier = Modifier.fillMaxWidth().heightIn(max = 220.dp)) {
                         Column(Modifier.verticalScroll(rememberScrollState())) {
                             offered.forEach { found ->
                                 Text(found, style = MaterialTheme.typography.bodyMedium, maxLines = 1,

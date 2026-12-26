@@ -204,6 +204,7 @@ private fun decodeImage(file: File): ImageBitmap? = runCatching {
 fun FileViewerScreen(open: OpenFile, model: PocketModel, onClose: () -> Unit,
                      onTerminal: (String, String?) -> Unit) {
     val context = LocalContext.current
+    val colors = LocalPocketColors.current
     val syntax = remember(open.language, open.name) { syntaxFor(open.language, open.name) }
     val command = remember(open.path) { runCommandFor(open.path) }
     var value by remember(open.path) { mutableStateOf(TextFieldValue(open.text)) }
@@ -240,7 +241,7 @@ fun FileViewerScreen(open: OpenFile, model: PocketModel, onClose: () -> Unit,
 
     BackHandler { leave() }
 
-    Scaffold(containerColor = Color.White, topBar = {
+    Scaffold(containerColor = colors.surface, topBar = {
         TopAppBar(title = {
             Column {
                 Text(open.name, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -276,7 +277,7 @@ fun FileViewerScreen(open: OpenFile, model: PocketModel, onClose: () -> Unit,
                     DropdownMenuItem(text = { Text(tr("文件信息")) }, leadingIcon = { Icon(Icons.Outlined.Info, null) },
                         onClick = { menu = false; showInfo = true })
                 }
-            }, colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.White))
+            }, colors = TopAppBarDefaults.topAppBarColors(containerColor = colors.surface))
     }) { padding ->
         Column(Modifier.padding(padding).fillMaxSize().imePadding()) {
             if (open.isText && searching) SearchBar(query, { query = it }, if (matches.isEmpty()) 0 else current + 1,
@@ -360,8 +361,9 @@ fun runCommandFor(path: String): String? {
 
 @Composable
 private fun InfoRow(label: String, value: String) {
+    val colors = LocalPocketColors.current
     Column(Modifier.padding(bottom = 10.dp)) {
-        Text(label, style = MaterialTheme.typography.labelSmall, color = Color(0xFF94A3B8))
+        Text(label, style = MaterialTheme.typography.labelSmall, color = colors.textFaint)
         Text(value, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
     }
 }
@@ -384,14 +386,18 @@ private fun copy(context: Context, label: String, value: String) {
 @Composable
 private fun CodeBody(open: OpenFile, value: TextFieldValue, onChange: (TextFieldValue) -> Unit,
                      editing: Boolean, syntax: SyntaxLang, matches: List<IntRange> = emptyList(), current: Int = -1) {
-    val highlighted = remember(value.text, syntax, matches, current) { highlight(value.text, syntax, matches, current) }
+    val colors = LocalPocketColors.current
+    val palette = if (colors.isDark) SyntaxColors.dark else SyntaxColors.light
+    val highlighted = remember(value.text, syntax, matches, current, palette) {
+        highlight(value.text, syntax, matches, current, palette)
+    }
     val transformation = remember(highlighted) { object : VisualTransformation {
         override fun filter(text: AnnotatedString): TransformedText =
             TransformedText(highlighted, OffsetMapping.Identity)
     } }
-    Surface(color = Color(0xFFFBFCFE), modifier = Modifier.fillMaxSize()) {
+    Surface(color = colors.fileBackground, modifier = Modifier.fillMaxSize()) {
         BasicTextField(value = value, onValueChange = onChange, readOnly = !editing,
-            textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 13.sp, color = SyntaxColors.plain,
+            textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 13.sp, color = palette.plain,
                 lineHeight = 19.sp),
             visualTransformation = transformation,
             modifier = Modifier.fillMaxSize().padding(horizontal = 14.dp, vertical = 10.dp))
@@ -400,13 +406,14 @@ private fun CodeBody(open: OpenFile, value: TextFieldValue, onChange: (TextField
 
 @Composable
 private fun ImageBody(open: OpenFile) {
+    val colors = LocalPocketColors.current
     val file = open.cache
     val bitmap by produceState<ImageBitmap?>(null, open.path) {
         value = if (file == null) null else withContext(Dispatchers.IO) { decodeImage(file) }
     }
     var scale by remember(open.path) { mutableFloatStateOf(1f) }
     var offset by remember(open.path) { mutableStateOf(Offset.Zero) }
-    Box(Modifier.fillMaxSize().background(Color(0xFF0B1220)).clipToBounds()
+    Box(Modifier.fillMaxSize().background(colors.imageBackground).clipToBounds()
         .pointerInput(open.path) {
             detectTransformGestures { _, pan, zoom, _ ->
                 scale = (scale * zoom).coerceIn(0.5f, 10f)
@@ -423,6 +430,7 @@ private fun ImageBody(open: OpenFile) {
 
 @Composable
 private fun PdfBody(open: OpenFile) {
+    val colors = LocalPocketColors.current
     val file = open.cache
     val renderer = remember(open.path) {
         if (file == null) null else runCatching {
@@ -437,7 +445,7 @@ private fun PdfBody(open: OpenFile) {
     val mutex = remember { Mutex() }
     var scale by remember(open.path) { mutableFloatStateOf(1f) }
     var offset by remember(open.path) { mutableStateOf(Offset.Zero) }
-    Column(Modifier.fillMaxSize().background(Color(0xFFEEF1F6))) {
+    Column(Modifier.fillMaxSize().background(colors.pdfBackground)) {
         // Pinch to zoom. Once magnified the pager stops taking horizontal drags,
         // otherwise panning a page would flip to the next one instead.
         HorizontalPager(state = pager, userScrollEnabled = scale <= 1.01f, modifier = Modifier.weight(1f)) { index ->
@@ -486,7 +494,8 @@ private fun PdfBody(open: OpenFile) {
 @Composable
 private fun SearchBar(query: String, onChange: (String) -> Unit, index: Int, total: Int,
                       onPrev: () -> Unit, onNext: () -> Unit, onClose: () -> Unit) {
-    Surface(color = Color(0xFFF1F5F9)) {
+    val colors = LocalPocketColors.current
+    Surface(color = colors.surfaceMuted) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             OutlinedTextField(query, onChange, singleLine = true, modifier = Modifier.weight(1f),
                 placeholder = { Text(tr("查找文本")) },
@@ -601,18 +610,19 @@ private fun ZipBody(open: OpenFile, model: PocketModel) {
 
 @Composable
 private fun NotViewable(open: OpenFile, reason: String = "") {
+    val colors = LocalPocketColors.current
     Column(Modifier.fillMaxSize().padding(32.dp), verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally) {
-        Icon(Icons.Outlined.Description, null, tint = Color(0xFF94A3B8), modifier = Modifier.size(48.dp))
+        Icon(Icons.Outlined.Description, null, tint = colors.textFaint, modifier = Modifier.size(48.dp))
         Text(open.name, modifier = Modifier.padding(top = 16.dp), fontWeight = FontWeight.SemiBold, maxLines = 2,
             overflow = TextOverflow.Ellipsis)
         Text(reason.ifBlank { open.note.ifBlank { tr("这个格式不能在内置查看器里显示。") } },
-            color = Color(0xFF64748B), style = MaterialTheme.typography.bodySmall,
+            color = colors.textSecondary, style = MaterialTheme.typography.bodySmall,
             modifier = Modifier.padding(top = 10.dp))
-        Text(tr("点右上角「更多」→「用其他应用打开」"), color = Color(0xFF64748B),
+        Text(tr("点右上角「更多」→「用其他应用打开」"), color = colors.textSecondary,
             style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 4.dp))
         Spacer(Modifier.height(12.dp))
         Text(humanSize(open.size) + " · " + open.mime, style = MaterialTheme.typography.labelSmall,
-            color = Color(0xFF94A3B8))
+            color = colors.textFaint)
     }
 }

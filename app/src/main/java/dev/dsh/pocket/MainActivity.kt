@@ -3,12 +3,15 @@ package dev.dsh.pocket
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.res.Configuration
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -45,6 +48,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
@@ -52,9 +56,6 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.CancellationException
 import org.json.JSONObject
 import java.util.Locale
-
-private val Blue = Color(0xFF2563EB)
-private val Surface = Color(0xFFF7F8FC)
 
 class MainActivity : ComponentActivity() {
     private val model: PocketModel by viewModels()
@@ -73,12 +74,31 @@ class MainActivity : ComponentActivity() {
         // language, or the per-app language chosen in Android settings. Lang.tr()
         // reads Locale.getDefault(), so this is what makes the switch follow.
         Locale.setDefault(resources.configuration.locales[0])
+        AppThemeStore.load(this)
         enableEdgeToEdge()
+        val systemDark = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK ==
+            Configuration.UI_MODE_NIGHT_YES
+        applySystemBarAppearance(resolveDarkTheme(AppThemeStore.mode, systemDark))
         setContent {
-            MaterialTheme(colorScheme = lightColorScheme(primary = Blue, background = Surface, surface = Color.White,
-                surfaceVariant = Color(0xFFF0F3F9), outline = Color(0xFFCBD5E1))) {
+            val themeMode = AppThemeStore.mode
+            val darkTheme = resolveDarkTheme(themeMode, isSystemInDarkTheme())
+            SideEffect { applySystemBarAppearance(darkTheme) }
+            PocketTheme(darkTheme) {
                 PocketApp(model) { permission.launch(TermuxConnection.PERMISSION) }
             }
+        }
+    }
+
+    private fun resolveDarkTheme(mode: AppThemeMode, systemDark: Boolean): Boolean = when (mode) {
+        AppThemeMode.SYSTEM -> systemDark
+        AppThemeMode.LIGHT -> false
+        AppThemeMode.DARK -> true
+    }
+
+    private fun applySystemBarAppearance(dark: Boolean) {
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = !dark
+            isAppearanceLightNavigationBars = !dark
         }
     }
 }
@@ -86,6 +106,7 @@ class MainActivity : ComponentActivity() {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun PocketApp(model: PocketModel, grant: () -> Unit) {
+    val colors = LocalPocketColors.current
     val state by model.state.collectAsStateWithLifecycle()
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var workspacePicker by remember { mutableStateOf(false) }
@@ -96,7 +117,7 @@ private fun PocketApp(model: PocketModel, grant: () -> Unit) {
     val safe: (() -> Unit) -> Unit = { block -> try { block() } catch (e: Exception) { model.error(e.message ?: tr("操作失败")) } }
     LaunchedEffect(state.error) { state.error?.let { snackbar.showSnackbar(it); model.dismissError() } }
     val addWorkspace = { model.browse(state.health?.string("home").orEmpty(), true); workspacePicker = true }
-    BoxWithConstraints(Modifier.fillMaxSize().background(Surface).statusBarsPadding()) {
+    BoxWithConstraints(Modifier.fillMaxSize().background(colors.background).statusBarsPadding()) {
         val wide = maxWidth >= 840.dp
         val panel: @Composable () -> Unit = {
             Sidebar(state, onSelect = { model.select(it); scope.launch { drawer.close() }; tab = 0 },
@@ -107,7 +128,7 @@ private fun PocketApp(model: PocketModel, grant: () -> Unit) {
         }
         val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
         val content: @Composable () -> Unit = {
-            Scaffold(containerColor = Surface, snackbarHost = { SnackbarHost(snackbar) }, topBar = {
+            Scaffold(containerColor = colors.background, snackbarHost = { SnackbarHost(snackbar) }, topBar = {
                 TopAppBar(title = {
                     Column {
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -115,7 +136,7 @@ private fun PocketApp(model: PocketModel, grant: () -> Unit) {
                                 overflow = TextOverflow.Ellipsis)
                             Text("  " + if (state.connected) tr("● Termux") else tr("○ 等待连接"),
                                 style = MaterialTheme.typography.labelSmall, maxLines = 1,
-                                color = if (state.connected) Color(0xFF16835F) else MaterialTheme.colorScheme.onSurfaceVariant)
+                                color = if (state.connected) colors.success else MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         if (tab == 0 && state.viewer == null) {
                             ChatStats(state.chat)
@@ -125,11 +146,11 @@ private fun PocketApp(model: PocketModel, grant: () -> Unit) {
                     actions = {
                         if (state.selected != null) IconButton(onClick = { model.newChat(); tab = 0 }) { Icon(Icons.Outlined.AddComment, tr("新建会话")) }
                         IconButton(onClick = { model.connect(); tab = if (state.connected) tab else 3 }) { Icon(Icons.Outlined.Refresh, tr("连接或刷新")) }
-                    }, colors = TopAppBarDefaults.topAppBarColors(containerColor = Surface))
+                    }, colors = TopAppBarDefaults.topAppBarColors(containerColor = colors.background))
             }, bottomBar = {
                 // With the keyboard up the bar sits underneath it; keeping it would
                 // reserve a blank band exactly where it used to be.
-                if (!imeVisible) NavigationBar(containerColor = Color.White, tonalElevation = 0.dp) {
+                if (!imeVisible) NavigationBar(containerColor = colors.surface, tonalElevation = 0.dp) {
                     val tabs = listOf(tr("对话") to Icons.Outlined.ChatBubbleOutline, tr("文件") to Icons.Outlined.FolderOpen, tr("终端") to Icons.Outlined.Terminal, tr("环境") to Icons.Outlined.Tune)
                     tabs.forEachIndexed { index, (label, icon) ->
                         NavigationBarItem(selected = tab == index, onClick = {
@@ -158,7 +179,7 @@ private fun PocketApp(model: PocketModel, grant: () -> Unit) {
         }
         if (wide) Row(Modifier.fillMaxSize()) {
             Box(Modifier.width(264.dp).fillMaxHeight()) { panel() }
-            VerticalDivider(color = Color(0xFFE5EAF1))
+            VerticalDivider(color = colors.border)
             Box(Modifier.weight(1f).fillMaxHeight()) { content() }
         } else ModalNavigationDrawer(drawerState = drawer, drawerContent = { ModalDrawerSheet { Box(Modifier.width(288.dp)) { panel() } } }) { content() }
     }
@@ -181,18 +202,19 @@ private fun Sidebar(state: PocketState, onSelect: (Workspace) -> Unit, onAdd: ()
                     onNew: () -> Unit, onSettings: () -> Unit, onStarChat: (JSONObject) -> Unit,
                     onDeleteChat: (JSONObject) -> Unit, onRenameChat: (JSONObject, String) -> Unit,
                     onStarWorkspace: (Workspace) -> Unit, onDeleteWorkspace: (Workspace) -> Unit) {
+    val colors = LocalPocketColors.current
     var chatMenu by remember { mutableStateOf<JSONObject?>(null) }
     var workspaceMenu by remember { mutableStateOf<Workspace?>(null) }
     var chatDelete by remember { mutableStateOf<JSONObject?>(null) }
     var chatRename by remember { mutableStateOf<JSONObject?>(null) }
     var renameValue by remember { mutableStateOf("") }
     var workspaceDelete by remember { mutableStateOf<Workspace?>(null) }
-    Column(Modifier.fillMaxSize().background(Color(0xFFF0F3F9)).padding(18.dp)) {
+    Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceVariant).padding(18.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 12.dp)) {
-            Surface(color = Blue, shape = RoundedCornerShape(12.dp)) { Icon(Icons.Outlined.Terminal, null, tint = Color.White, modifier = Modifier.padding(10.dp)) }
+            Surface(color = MaterialTheme.colorScheme.primary, shape = RoundedCornerShape(12.dp)) { Icon(Icons.Outlined.Terminal, null, tint = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.padding(10.dp)) }
             Column(Modifier.padding(start = 12.dp)) {
                 Text("DSH Pocket", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium)
-                Text(tr("你的移动开发空间"), color = Color(0xFF64748B), style = MaterialTheme.typography.labelSmall)
+                Text(tr("你的移动开发空间"), color = colors.textSecondary, style = MaterialTheme.typography.labelSmall)
             }
         }
         Spacer(Modifier.height(22.dp))
@@ -200,58 +222,58 @@ private fun Sidebar(state: PocketState, onSelect: (Workspace) -> Unit, onAdd: ()
             Icon(Icons.Outlined.Add, null); Spacer(Modifier.width(8.dp)); Text(tr("新建对话"))
         }
         Row(Modifier.fillMaxWidth().padding(top = 24.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-            Text(tr("工作区"), style = MaterialTheme.typography.labelMedium, color = Color(0xFF64748B))
+            Text(tr("工作区"), style = MaterialTheme.typography.labelMedium, color = colors.textSecondary)
             IconButton(onClick = onAdd, enabled = state.connected) { Icon(Icons.Outlined.CreateNewFolder, tr("添加工作区"), modifier = Modifier.size(20.dp)) }
         }
         LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             items(state.workspaces, key = { it.id }) { workspace ->
-                Surface(color = if (state.selected?.id == workspace.id) Color.White else Color.Transparent, shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth().clickable { onSelect(workspace) }) {
+                Surface(color = if (state.selected?.id == workspace.id) colors.surface else Color.Transparent, shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth().clickable { onSelect(workspace) }) {
                     Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                         Icon(if (workspace.starred) Icons.Outlined.Star else Icons.Outlined.Folder, null,
-                            tint = if (workspace.starred) Color(0xFFE0A800) else if (workspace.available) Blue else Color.Gray, modifier = Modifier.size(20.dp))
+                            tint = if (workspace.starred) colors.star else if (workspace.available) MaterialTheme.colorScheme.primary else colors.textFaint, modifier = Modifier.size(20.dp))
                         Column(Modifier.padding(start = 10.dp).weight(1f)) {
                             Text(workspace.name, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
-                            Text(workspace.path, maxLines = 1, overflow = TextOverflow.Ellipsis, color = Color(0xFF64748B), style = MaterialTheme.typography.labelSmall)
+                            Text(workspace.path, maxLines = 1, overflow = TextOverflow.Ellipsis, color = colors.textSecondary, style = MaterialTheme.typography.labelSmall)
                         }
                         IconButton(onClick = { workspaceMenu = workspace }, modifier = Modifier.size(28.dp)) {
-                            Icon(Icons.Outlined.MoreVert, tr("工作区操作"), modifier = Modifier.size(17.dp), tint = Color(0xFF94A3B8))
+                            Icon(Icons.Outlined.MoreVert, tr("工作区操作"), modifier = Modifier.size(17.dp), tint = colors.textFaint)
                         }
                     }
                 }
             }
-            item { Text(tr("最近对话"), color = Color(0xFF64748B), style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(top = 24.dp, bottom = 8.dp)) }
+            item { Text(tr("最近对话"), color = colors.textSecondary, style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(top = 24.dp, bottom = 8.dp)) }
             items(state.chats, key = { it.string("id") }) { chat ->
                 val starred = chat.optBoolean("starred", false)
                 val active = state.chat?.string("id") == chat.string("id")
-                Surface(color = if (active) Color(0xFFE8EFFF) else Color.Transparent,
+                Surface(color = if (active) colors.primaryContainer else Color.Transparent,
                     shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth()) {
                     Row(Modifier.fillMaxWidth().clickable { onChat(chat.getString("id")) }.padding(vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically) {
-                        Box(Modifier.width(3.dp).height(30.dp).background(if (active) Blue else Color.Transparent,
+                        Box(Modifier.width(3.dp).height(30.dp).background(if (active) MaterialTheme.colorScheme.primary else Color.Transparent,
                             RoundedCornerShape(2.dp)))
                         Icon(if (starred) Icons.Outlined.Star else Icons.Outlined.ChatBubbleOutline, null,
                             modifier = Modifier.padding(start = 8.dp).size(16.dp),
-                            tint = if (starred) Color(0xFFE0A800) else if (active) Blue else Color(0xFF64748B))
+                            tint = if (starred) colors.star else if (active) MaterialTheme.colorScheme.primary else colors.textSecondary)
                         Column(Modifier.padding(start = 10.dp).weight(1f)) {
                             Text(chat.string("title"), maxLines = 1, overflow = TextOverflow.Ellipsis,
                                 style = MaterialTheme.typography.bodySmall,
                                 fontWeight = if (active) FontWeight.Medium else FontWeight.Normal,
-                                color = if (active) Color(0xFF1D4ED8) else Color.Unspecified)
+                                color = if (active) colors.onPrimaryContainer else Color.Unspecified)
                             val status = chat.string("status")
                             if (status == "running" || status == "error") Text(
                                 if (status == "running") tr("运行中") else tr("出错"), style = MaterialTheme.typography.labelSmall,
-                                color = if (status == "running") Blue else MaterialTheme.colorScheme.error)
+                                color = if (status == "running") MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error)
                         }
                         IconButton(onClick = { chatMenu = chat }, modifier = Modifier.size(28.dp)) {
-                            Icon(Icons.Outlined.MoreVert, tr("对话操作"), modifier = Modifier.size(16.dp), tint = Color(0xFF94A3B8))
+                            Icon(Icons.Outlined.MoreVert, tr("对话操作"), modifier = Modifier.size(16.dp), tint = colors.textFaint)
                         }
                     }
                 }
             }
         }
-        HorizontalDivider(color = Color(0xFFE0E6F0))
+        HorizontalDivider(color = colors.divider)
         TextButton(onClick = onSettings, modifier = Modifier.fillMaxWidth()) { Icon(Icons.Outlined.Tune, null); Spacer(Modifier.width(8.dp)); Text(tr("连接与模型设置")) }
-        Text(BuildConfig.VERSION_NAME + " · " + tr("开发预览"), style = MaterialTheme.typography.labelSmall, color = Color(0xFF94A3B8), modifier = Modifier.padding(12.dp))
+        Text(BuildConfig.VERSION_NAME + " · " + tr("开发预览"), style = MaterialTheme.typography.labelSmall, color = colors.textFaint, modifier = Modifier.padding(12.dp))
     }
     chatMenu?.let { chat ->
         DropdownMenu(expanded = true, onDismissRequest = { chatMenu = null }) {
@@ -298,6 +320,7 @@ private fun Sidebar(state: PocketState, onSelect: (Workspace) -> Unit, onAdd: ()
 
 @Composable
 private fun ChatPane(state: PocketState, model: PocketModel, onSetup: () -> Unit, onWorkspace: () -> Unit) {
+    val colors = LocalPocketColors.current
     if (!state.connected) { EmptyPanel(Icons.Outlined.Hub, tr("把开发环境带在身边"), tr("连接本机 Termux，在真实项目中对话、修改文件和运行命令。"), tr("配置本地环境"), onSetup); return }
     if (state.selected == null) { EmptyPanel(Icons.Outlined.FolderOpen, tr("从一个文件夹开始"), tr("选择已有项目，或创建一个新的目录。文件保留在原位置。"), tr("选择工作区"), onWorkspace); return }
     if (state.chat == null) { EmptyPanel(Icons.Outlined.AutoAwesome, tr("今天想做些什么？"), state.selected.path, tr("在此项目新建对话")) { model.newChat() }; return }
@@ -313,9 +336,25 @@ private fun ChatPane(state: PocketState, model: PocketModel, onSetup: () -> Unit
     val chatId = chat.string("id")
     var editing by remember(chatId) { mutableStateOf<Timeline.Bubble?>(null) }
     var editText by remember(chatId) { mutableStateOf("") }
+    var editAttachments by remember(chatId) { mutableStateOf<List<Attachment>>(emptyList()) }
+    var editAttaching by remember(chatId) { mutableStateOf(false) }
+    var versionBubble by remember(chatId) { mutableStateOf<Timeline.Bubble?>(null) }
+    var historyOpen by remember(chatId) { mutableStateOf(false) }
+    val historyEntries = chat.objects("history")
     val context = LocalContext.current
+    val editScope = rememberCoroutineScope()
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isNotEmpty()) model.attachBatch(context, uris)
+    }
+    val editPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) {
+            editAttaching = true
+            editScope.launch {
+                try { editAttachments = editAttachments + model.prepareEditAttachments(context, uris) }
+                catch (e: Exception) { model.error(e.message ?: tr("附件读取失败")) }
+                finally { editAttaching = false }
+            }
+        }
     }
     val listState = rememberLazyListState()
     // Returning to a transcript (a tab switch, a rotation) resumes where it was
@@ -355,23 +394,39 @@ private fun ChatPane(state: PocketState, model: PocketModel, onSetup: () -> Unit
         if (imeVisible && groups.isNotEmpty()) listState.animateScrollToItem(groups.lastIndex)
     }
     Column(Modifier.fillMaxSize()) {
+        if (historyEntries.isNotEmpty()) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.End) {
+                TextButton(onClick = { historyOpen = true }) {
+                    Icon(Icons.Outlined.History, null, modifier = Modifier.size(16.dp))
+                    Text(tr("修改与回答记录 · ") + historyEntries.size,
+                        modifier = Modifier.padding(start = 5.dp), style = MaterialTheme.typography.labelSmall)
+                }
+            }
+        }
         LazyColumn(state = listState, modifier = Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(horizontal = 24.dp, vertical = 20.dp), verticalArrangement = Arrangement.spacedBy(22.dp)) {
             if (messages.isEmpty()) item {
                 Column(Modifier.fillMaxWidth().padding(top = 56.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                    Icon(Icons.Outlined.Code, null, tint = Blue, modifier = Modifier.size(42.dp))
+                    Icon(Icons.Outlined.Code, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(42.dp))
                     Text(tr("从想法，到运行"), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 18.dp))
-                    Text(tr("描述任务，DSH 会在当前项目里工作。"), color = Color(0xFF64748B), modifier = Modifier.padding(top = 10.dp))
+                    Text(tr("描述任务，DSH 会在当前项目里工作。"), color = colors.textSecondary, modifier = Modifier.padding(top = 10.dp))
                 }
             }
             itemsIndexed(groups, key = { _, group -> "group-${group.seq}" }) { index, group ->
                 TimelineGroupRow(group, running = running && index == groups.lastIndex,
                     interactionsEnabled = !running,
                     canRegenerate = index == lastAssistantIndex && !running,
-                    onEdit = { bubble -> editing = bubble; editText = bubble.text },
+                    onEdit = { bubble ->
+                        editing = bubble; editText = bubble.text
+                        editAttachments = bubble.attachments.map { Attachment(it.name, it.mimeType, path = it.path) }
+                    },
                     onRegenerate = { model.regenerate() },
+                    continuationPending = state.continuationPending,
+                    onContinue = { bubble -> model.continueGeneration(bubble.messageId) },
+                    onShowVersions = { bubble -> versionBubble = bubble },
                     onOpenAttachment = { attachment -> model.openAttachment(attachment.path, attachment.name) })
             }
-            if (running) item { Row(verticalAlignment = Alignment.CenterVertically) { CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp); Text(tr("DSH 正在工作…"), modifier = Modifier.padding(start = 10.dp), color = Color(0xFF64748B)) } }
+            if (running) item { Row(verticalAlignment = Alignment.CenterVertically) { CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp); Text(tr("DSH 正在工作…"), modifier = Modifier.padding(start = 10.dp), color = colors.textSecondary) } }
             if (chat.string("error").isNotBlank()) item { Text(chat.string("error"), color = MaterialTheme.colorScheme.error) }
         }
         // Every chat is continuable, including one restored from a previous run:
@@ -397,10 +452,10 @@ private fun ChatPane(state: PocketState, model: PocketModel, onSetup: () -> Unit
             }
             OutlinedTextField(value = input, onValueChange = { input = it }, placeholder = { Text(tr("描述你想完成的任务…")) }, modifier = Modifier.fillMaxWidth(), minLines = 2, maxLines = 6,
                 shape = RoundedCornerShape(18.dp),
-                leadingIcon = { IconButton(onClick = { picker.launch(arrayOf("*/*")) }) { Icon(Icons.Outlined.AttachFile, tr("添加附件"), tint = Color(0xFF64748B)) } },
+                leadingIcon = { IconButton(onClick = { picker.launch(arrayOf("*/*")) }) { Icon(Icons.Outlined.AttachFile, tr("添加附件"), tint = colors.textSecondary) } },
                 trailingIcon = {
                     if (running) IconButton(onClick = model::stop) { Icon(Icons.Outlined.StopCircle, tr("停止任务"), tint = MaterialTheme.colorScheme.error) }
-                    else IconButton(enabled = input.isNotBlank(), onClick = { model.send(input); input = "" }) { Icon(Icons.AutoMirrored.Outlined.Send, tr("发送"), tint = if (input.isNotBlank()) Blue else Color.Gray) }
+                    else IconButton(enabled = input.isNotBlank(), onClick = { model.send(input); input = "" }) { Icon(Icons.AutoMirrored.Outlined.Send, tr("发送"), tint = if (input.isNotBlank()) MaterialTheme.colorScheme.primary else colors.textFaint) }
                 })
             ChatModelControls(state, model, running)
         }
@@ -408,25 +463,136 @@ private fun ChatPane(state: PocketState, model: PocketModel, onSetup: () -> Unit
     editing?.let { bubble ->
         AlertDialog(onDismissRequest = { editing = null },
             title = { Text(tr("修改输入")) },
-            text = { OutlinedTextField(editText, { editText = it }, modifier = Modifier.fillMaxWidth(),
-                minLines = 3, maxLines = 10, label = { Text(tr("消息内容")) }) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(editText, { editText = it }, modifier = Modifier.fillMaxWidth(),
+                        minLines = 3, maxLines = 10, label = { Text(tr("消息内容")) })
+                    if (editAttachments.isNotEmpty()) {
+                        Column(Modifier.fillMaxWidth().heightIn(max = 180.dp).verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            editAttachments.forEach { file ->
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(if (file.mimeType.startsWith("image/")) Icons.Outlined.Image
+                                        else Icons.Outlined.InsertDriveFile, null, modifier = Modifier.size(16.dp))
+                                    Text(file.name, modifier = Modifier.weight(1f).padding(start = 6.dp),
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    IconButton(onClick = { editAttachments = editAttachments.filterNot { it.id == file.id } },
+                                        modifier = Modifier.size(28.dp)) {
+                                        Icon(Icons.Outlined.Close, tr("移除附件"), modifier = Modifier.size(16.dp))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    OutlinedButton(enabled = !editAttaching, onClick = { editPicker.launch(arrayOf("*/*")) }) {
+                        Icon(Icons.Outlined.AttachFile, null, modifier = Modifier.size(16.dp))
+                        Text(if (editAttaching) tr("正在读取附件…") else tr("添加附件"), modifier = Modifier.padding(start = 6.dp))
+                    }
+                    Text(tr("附件会随本次修改一起保存，旧版本仍可在回答历史中回溯。"),
+                        style = MaterialTheme.typography.labelSmall, color = LocalPocketColors.current.textSecondary)
+                }
+            },
             confirmButton = {
-                TextButton(enabled = editText.isNotBlank() && !running, onClick = {
+                TextButton(enabled = editText.isNotBlank() && !running && !editAttaching, onClick = {
                     val seq = bubble.messageSeq
+                    val nextAttachments = editAttachments
                     editing = null
-                    model.editAndResend(seq, editText.trim())
+                    model.editAndResend(seq, editText.trim(), nextAttachments)
                 }) { Text(tr("保存并重新发送")) }
             },
             dismissButton = { TextButton(onClick = { editing = null }) { Text(tr("取消")) } })
     }
+    versionBubble?.let { bubble -> MessageVersionsDialog(bubble) { versionBubble = null } }
+    if (historyOpen) ChatHistoryDialog(historyEntries,
+        onRestore = { id -> historyOpen = false; model.restoreHistory(id) },
+        onDismiss = { historyOpen = false })
+}
+
+@Composable
+private fun MessageVersionsDialog(bubble: Timeline.Bubble, onDismiss: () -> Unit) {
+    val colors = LocalPocketColors.current
+    AlertDialog(onDismissRequest = onDismiss,
+        title = { Text(tr("回答记录")) },
+        text = {
+            Column(Modifier.fillMaxWidth().heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                val versions = bubble.versionDetails.ifEmpty {
+                    listOf(MessageVersionInfo(bubble.text, bubble.status, bubble.finishReason))
+                }
+                versions.forEachIndexed { index, version ->
+                    Surface(color = colors.surfaceMuted, shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, colors.border)) {
+                        Column(Modifier.fillMaxWidth().padding(10.dp)) {
+                            Text(tr("版本 ") + (index + 1) + " · " + version.status +
+                                if (version.reason.isNotBlank()) " · " + version.reason else "",
+                                style = MaterialTheme.typography.labelSmall, color = colors.textSecondary)
+                            SelectionContainer {
+                                Text(version.text.ifBlank { tr("（空）") },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    modifier = Modifier.padding(top = 5.dp))
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text(tr("关闭")) } })
+}
+
+@Composable
+private fun ChatHistoryDialog(entries: List<JSONObject>, onRestore: (String) -> Unit, onDismiss: () -> Unit) {
+    val colors = LocalPocketColors.current
+    AlertDialog(onDismissRequest = onDismiss,
+        title = { Text(tr("修改与回答记录")) },
+        text = {
+            Column(Modifier.fillMaxWidth().heightIn(max = 440.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                entries.asReversed().forEach { entry ->
+                    val kind = entry.string("kind")
+                    val title = when (kind) {
+                        "rewind" -> tr("修改前的记录")
+                        "assistant-version" -> tr("中断前的回答")
+                        "restore" -> tr("恢复分支前的记录")
+                        else -> tr("历史记录")
+                    }
+                    Surface(color = colors.surfaceMuted, shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, colors.border)) {
+                        Column(Modifier.fillMaxWidth().padding(10.dp)) {
+                            Text(title, style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Medium)
+                            val previous = entry.optJSONObject("previous")
+                            if (previous != null) {
+                                Text(previous.string("text").ifBlank { tr("（空）") },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    modifier = Modifier.padding(top = 5.dp))
+                            } else {
+                                entry.objects("messages").forEach { message ->
+                                    val role = if (message.string("role") == "user") tr("你") else "DSH"
+                                    Text(role + "：" + message.string("text").ifBlank { tr("（空）") },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        modifier = Modifier.padding(top = 5.dp))
+                                }
+                            }
+                            if (kind == "rewind" && entry.string("id").isNotBlank()) {
+                                TextButton(onClick = { onRestore(entry.string("id")) }) {
+                                    Text(tr("恢复这一分支"))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text(tr("关闭")) } })
 }
 
 @Composable
 private fun EmptyPanel(icon: ImageVector, title: String, subtitle: String, action: String, onClick: () -> Unit) {
+    val colors = LocalPocketColors.current
     Column(Modifier.fillMaxSize().padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-        Surface(color = Color(0xFFE8EFFF), shape = RoundedCornerShape(24.dp)) { Icon(icon, null, tint = Blue, modifier = Modifier.padding(24.dp).size(40.dp)) }
+        Surface(color = colors.primaryContainer, shape = RoundedCornerShape(24.dp)) { Icon(icon, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(24.dp).size(40.dp)) }
         Text(title, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 24.dp))
-        Text(subtitle, color = Color(0xFF64748B), modifier = Modifier.padding(top = 12.dp, bottom = 24.dp), style = MaterialTheme.typography.bodyMedium)
+        Text(subtitle, color = colors.textSecondary, modifier = Modifier.padding(top = 12.dp, bottom = 24.dp), style = MaterialTheme.typography.bodyMedium)
         Button(onClick = onClick, shape = RoundedCornerShape(12.dp)) { Text(action) }
     }
 }
@@ -458,12 +624,13 @@ private fun FilesPane(state: PocketState, model: PocketModel, onWorkspace: () ->
 
 @Composable
 private fun FileRow(entry: FileEntry, onClick: () -> Unit, onRun: (() -> Unit)? = null) {
+    val colors = LocalPocketColors.current
     ListItem(headlineContent = { Text(entry.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
         supportingContent = { Text(if (entry.directory) tr("文件夹") else humanSize(entry.size), style = MaterialTheme.typography.labelSmall) },
         leadingContent = { Icon(if (entry.directory) Icons.Outlined.Folder else fileIcon(entry.name), null,
-            tint = if (entry.directory) Blue else Color(0xFF64748B)) },
+            tint = if (entry.directory) MaterialTheme.colorScheme.primary else colors.textSecondary) },
         trailingContent = onRun?.let { action -> {
-            IconButton(onClick = action) { Icon(Icons.Outlined.PlayArrow, tr("在终端运行"), tint = Blue) }
+            IconButton(onClick = action) { Icon(Icons.Outlined.PlayArrow, tr("在终端运行"), tint = MaterialTheme.colorScheme.primary) }
         } },
         modifier = Modifier.clickable(onClick = onClick),
         colors = ListItemDefaults.colors(containerColor = Color.Transparent))
@@ -558,22 +725,23 @@ private fun EnvironmentCard(
     initiallyExpanded: Boolean = false,
     content: @Composable ColumnScope.() -> Unit,
 ) {
+    val colors = LocalPocketColors.current
     var expanded by rememberSaveable(title) { mutableStateOf(initiallyExpanded) }
-    Surface(shape = RoundedCornerShape(18.dp), color = Color.White, modifier = Modifier.fillMaxWidth()) {
+    Surface(shape = RoundedCornerShape(18.dp), color = colors.surface, modifier = Modifier.fillMaxWidth()) {
         Column {
             Row(Modifier.fillMaxWidth().clickable { expanded = !expanded }.padding(18.dp),
                 verticalAlignment = Alignment.CenterVertically) {
-                Icon(icon, null, tint = Blue, modifier = Modifier.size(21.dp))
+                Icon(icon, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(21.dp))
                 Column(Modifier.padding(start = 12.dp).weight(1f)) {
                     Text(title, fontWeight = FontWeight.SemiBold)
                     if (!subtitle.isNullOrBlank()) Text(subtitle, style = MaterialTheme.typography.bodySmall,
-                        color = Color(0xFF64748B), modifier = Modifier.padding(top = 2.dp))
+                        color = colors.textSecondary, modifier = Modifier.padding(top = 2.dp))
                 }
                 Icon(if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
-                    if (expanded) tr("收起") else tr("展开"), tint = Color(0xFF94A3B8))
+                    if (expanded) tr("收起") else tr("展开"), tint = colors.textFaint)
             }
             if (expanded) {
-                HorizontalDivider(color = Color(0xFFEFF2F7))
+                HorizontalDivider(color = colors.divider)
                 Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp), content = content)
             }
         }
@@ -582,8 +750,9 @@ private fun EnvironmentCard(
 
 @Composable
 private fun InfoRow(label: String, value: String, emphasize: Boolean = false) {
+    val colors = LocalPocketColors.current
     Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), verticalAlignment = Alignment.Top) {
-        Text(label, style = MaterialTheme.typography.bodySmall, color = Color(0xFF64748B),
+        Text(label, style = MaterialTheme.typography.bodySmall, color = colors.textSecondary,
             modifier = Modifier.width(92.dp))
         Text(value.ifBlank { "—" }, style = MaterialTheme.typography.bodySmall,
             fontWeight = if (emphasize) FontWeight.Medium else FontWeight.Normal,
@@ -595,6 +764,7 @@ private fun InfoRow(label: String, value: String, emphasize: Boolean = false) {
 @Composable
 private fun ConnectionEnvironmentCard(state: PocketState, model: PocketModel, grant: () -> Unit, safe: (() -> Unit) -> Unit) {
     val context = LocalContext.current
+    val colors = LocalPocketColors.current
     val result by TermuxConnection.lastResult.collectAsStateWithLifecycle()
     val permitted by TermuxConnection.allowed.collectAsStateWithLifecycle()
     var onboarding by remember { mutableStateOf(false) }
@@ -624,7 +794,7 @@ private fun ConnectionEnvironmentCard(state: PocketState, model: PocketModel, gr
             // the better part of an hour, and only the user knows where they are. It is
             // written into Termux once, so it is a starting choice, not a setting.
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(tr("包源"), style = MaterialTheme.typography.bodySmall, color = Color(0xFF64748B))
+                Text(tr("包源"), style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
                 FilterChip(selected = state.mirror == "global", onClick = { model.setMirror("global") }, label = { Text(tr("全球")) })
                 FilterChip(selected = state.mirror == "china", onClick = { model.setMirror("china") }, label = { Text(tr("中国大陆")) })
             }
@@ -633,7 +803,7 @@ private fun ConnectionEnvironmentCard(state: PocketState, model: PocketModel, gr
             // ① Android must allow this app to run commands in Termux.
             if (permitted) {
                 Text(tr("✓ ① 已允许本应用在 Termux 中运行命令"), style = MaterialTheme.typography.bodySmall,
-                    color = Color(0xFF16835F))
+                    color = colors.success)
             } else {
                 Button(onClick = grant) { Text(tr("① 授予 Termux 权限")) }
                 Text(tr("系统会弹出授权框，允许即可。"), style = MaterialTheme.typography.bodySmall)
@@ -648,7 +818,7 @@ private fun ConnectionEnvironmentCard(state: PocketState, model: PocketModel, gr
             }
             when (termuxReady) {
                 true -> Text(tr("✓ ② Termux 已允许其他应用运行命令"), style = MaterialTheme.typography.bodySmall,
-                    color = Color(0xFF16835F))
+                    color = colors.success)
                 else -> {
                     OutlinedButton(onClick = {
                         (context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
@@ -670,7 +840,7 @@ private fun ConnectionEnvironmentCard(state: PocketState, model: PocketModel, gr
             }
         }
         if (state.connected && health != null) {
-            Surface(shape = RoundedCornerShape(12.dp), color = Color(0xFFF8FAFC),
+            Surface(shape = RoundedCornerShape(12.dp), color = colors.surfaceMuted,
                 modifier = Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(tr("本地服务状态"), style = MaterialTheme.typography.bodyMedium,
@@ -687,7 +857,7 @@ private fun ConnectionEnvironmentCard(state: PocketState, model: PocketModel, gr
         }
         Button(onClick = { model.connect() }, enabled = !state.connecting) {
             if (state.connecting) {
-                CircularProgressIndicator(Modifier.size(16.dp), color = Color.White, strokeWidth = 2.dp)
+                CircularProgressIndicator(Modifier.size(16.dp), color = MaterialTheme.colorScheme.onPrimary, strokeWidth = 2.dp)
                 Spacer(Modifier.width(8.dp))
             }
             Text(if (state.connecting) tr("正在连接…")
@@ -772,6 +942,7 @@ private fun ConnectionEnvironmentCard(state: PocketState, model: PocketModel, gr
 @Composable
 private fun DshEngineEnvironmentCard(state: PocketState, model: PocketModel, safe: (() -> Unit) -> Unit) {
     val context = LocalContext.current
+    val colors = LocalPocketColors.current
     val health = state.health
     val engine = health?.optJSONObject("engine")
     val dsh = health?.string("dsh").orEmpty()
@@ -805,14 +976,14 @@ private fun DshEngineEnvironmentCard(state: PocketState, model: PocketModel, saf
             if (state.engineLog.isNotBlank()) {
                 val logScroll = rememberScrollState()
                 LaunchedEffect(state.engineLog, logScroll.maxValue) { logScroll.scrollTo(logScroll.maxValue) }
-                Surface(shape = RoundedCornerShape(10.dp), color = Color(0xFF0F172A), modifier = Modifier.fillMaxWidth()) {
-                    Text(state.engineLog, fontFamily = FontFamily.Monospace, color = Color(0xFFE2E8F0),
+                Surface(shape = RoundedCornerShape(10.dp), color = colors.codeBackground, modifier = Modifier.fillMaxWidth()) {
+                    Text(state.engineLog, fontFamily = FontFamily.Monospace, color = colors.codeText,
                         style = MaterialTheme.typography.bodySmall,
                         modifier = Modifier.heightIn(max = 200.dp).verticalScroll(logScroll).padding(10.dp))
                 }
             }
         } else {
-            Surface(shape = RoundedCornerShape(12.dp), color = Color(0xFFF8FAFC),
+            Surface(shape = RoundedCornerShape(12.dp), color = colors.surfaceMuted,
                 modifier = Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(tr("引擎状态"), style = MaterialTheme.typography.bodyMedium,
@@ -840,7 +1011,7 @@ private fun DshEngineEnvironmentCard(state: PocketState, model: PocketModel, saf
             }
             Text(if (runningSessions > 0) tr("有会话正在运行，停止后才能切换模式。")
                 else tr("模式是引擎启动参数；切换后会重启空闲引擎，聊天记录和工作区不会丢失。"),
-                style = MaterialTheme.typography.bodySmall, color = Color(0xFF64748B))
+                style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
             if (state.engineSwitching) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
@@ -862,11 +1033,52 @@ private fun DshEngineEnvironmentCard(state: PocketState, model: PocketModel, saf
 }
 
 @Composable
+private fun AppSettingsEnvironmentCard(state: PocketState) {
+    val context = LocalContext.current
+    val colors = LocalPocketColors.current
+    val health = state.health
+    val themeMode = AppThemeStore.mode
+    EnvironmentCard(
+        title = tr("应用设置与关于"),
+        icon = Icons.Outlined.Settings,
+        subtitle = tr("外观、版本与本地服务信息"),
+    ) {
+        Text(tr("外观模式"), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            AppThemeMode.values().forEach { mode ->
+                val label = when (mode) {
+                    AppThemeMode.SYSTEM -> tr("跟随系统")
+                    AppThemeMode.LIGHT -> tr("浅色")
+                    AppThemeMode.DARK -> tr("深色")
+                }
+                FilterChip(
+                    selected = themeMode == mode,
+                    onClick = { AppThemeStore.set(context, mode) },
+                    label = { Text(label) },
+                )
+            }
+        }
+        Text(tr("切换后立即生效，并在下次启动时保留；跟随系统会随设备外观自动切换。"),
+            style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
+        HorizontalDivider(color = colors.divider)
+        Text(tr("应用与本地服务"), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+        InfoRow(tr("应用版本"), BuildConfig.VERSION_NAME)
+        InfoRow(tr("版本代码"), BuildConfig.VERSION_CODE.toString())
+        InfoRow(tr("应用包名"), BuildConfig.APPLICATION_ID)
+        InfoRow(tr("本地服务版本"), health?.string("version").orEmpty())
+        InfoRow(tr("本地服务地址"), health?.string("address").orEmpty().ifBlank { "127.0.0.1" })
+        Text(tr("主题偏好仅保存在本机；对话与项目文件由本机 Termux 服务管理。"),
+            style = MaterialTheme.typography.bodySmall, color = colors.textFaint)
+    }
+}
+
+@Composable
 private fun EnvironmentPane(state: PocketState, model: PocketModel, grant: () -> Unit, safe: (() -> Unit) -> Unit) {
+    val colors = LocalPocketColors.current
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)) {
         Text(tr("本地环境"), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
-        Text(tr("DSH 和命令运行在手机上的完整 Termux 中。下面的卡片可折叠。"), color = Color(0xFF64748B))
+        Text(tr("DSH 和命令运行在手机上的完整 Termux 中。下面的卡片可折叠。"), color = colors.textSecondary)
         ConnectionEnvironmentCard(state, model, grant, safe)
         DshEngineEnvironmentCard(state, model, safe)
         EnvironmentCard(
@@ -890,7 +1102,8 @@ private fun EnvironmentPane(state: PocketState, model: PocketModel, grant: () ->
         ) {
             PhoneControlPane()
         }
+        AppSettingsEnvironmentCard(state)
         Text(tr("DSH Pocket · 独立开发项目，与 DeepSeek 官方应用无隶属关系。"),
-            style = MaterialTheme.typography.labelSmall, color = Color(0xFF94A3B8))
+            style = MaterialTheme.typography.labelSmall, color = colors.textFaint)
     }
 }

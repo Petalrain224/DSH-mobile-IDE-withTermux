@@ -18,11 +18,31 @@ export function connectionSettings(input) {
   if (suffix) pathname = pathname.slice(0, -suffix.length);
   if (!suffix && !pathname && protocol !== 'deepseek-messages' && input.autoVersion !== false) pathname = '/v1';
   url.pathname = pathname || '/';
+  const normalized = { ...input, protocol, baseUrl: url.href.replace(/\/+$/, '') };
   return { protocol, provider: protocol === 'deepseek-messages' ? 'deepseek-official' : 'pocket-openai',
-    baseUrl: url.href.replace(/\/+$/, ''), model: input.model?.trim() || '', apiKey: input.apiKey || '',
+    baseUrl: normalized.baseUrl, model: input.model?.trim() || '', apiKey: input.apiKey || '',
     autoVersion: input.autoVersion !== false, reasoningEffort: reasoningEffort(input.reasoningEffort, protocol), vision: input.vision === true,
     ...(input.phone && typeof input.phone.token === 'string' && /^[a-zA-Z0-9-]{64,100}$/.test(input.phone.token) && Number.isInteger(input.phone.port) && input.phone.port > 1024 && input.phone.port < 65536
-      ? { phone: { token: input.phone.token, port: input.phone.port } } : {}), ...modelLimits(input) };
+      ? { phone: { token: input.phone.token, port: input.phone.port } } : {}), ...modelLimits(normalized) };
+}
+
+/**
+ * There is no published DeepSeek endpoint that reports a model's context
+ * window. In automatic mode official DeepSeek endpoints therefore use the
+ * documented 1M window, while unknown providers stay conservative and ask the
+ * user to choose a value manually once the endpoint is not DeepSeek.
+ */
+export function contextWindowFor(input) {
+  const mode = input.contextWindowMode === 'manual' ? 'manual' : 'auto';
+  const requested = Number(input.contextWindow);
+  const clamp = (value, fallback) => Number.isFinite(value) && value >= 4096
+    ? Math.min(Math.round(value), 4194304) : fallback;
+  if (mode === 'manual') return { contextWindowMode: mode, contextWindow: clamp(requested, 131072) };
+  let host = '';
+  try { host = new URL(String(input.baseUrl || '')).hostname.toLowerCase(); } catch { /* Empty built-in preset. */ }
+  const deepSeek = host === 'api.deepseek.com'
+    || (!host && (input.protocol === 'deepseek-messages' || input.provider === 'deepseek-official'));
+  return { contextWindowMode: mode, contextWindow: deepSeek ? 1000000 : 131072 };
 }
 
 function reasoningEffort(value, protocol) {
@@ -41,14 +61,14 @@ export function modelLimits(input) {
     const parsed = Number(value);
     return Number.isFinite(parsed) && parsed >= min ? Math.min(Math.round(parsed), max) : fallback;
   };
-  return { contextWindow: clamp(input.contextWindow, 131072, 4096, 4194304),
+  return { ...contextWindowFor(input),
     maxTokens: clamp(input.maxTokens, 8192, 256, 131072) };
 }
 
 // Process fingerprint. Bumped whenever anything baked into a running engine changes:
 // the generated patch, or the environment it is spawned with. A live engine is reused
 // across turns, so without a bump a shipped fix keeps failing until the app restarts.
-const PATCH_REVISION = 3;
+const PATCH_REVISION = 4;
 export const connectionSignature = settings => crypto.createHash('sha256')
   .update(JSON.stringify({ patch: PATCH_REVISION, settings })).digest('hex');
 
@@ -56,7 +76,7 @@ export function writeProviderPatch(stateDir, id, settings) {
   const dir = path.join(stateDir, 'provider-patches');
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const model = { id: settings.model, name: settings.model,
-    contextWindow: settings.contextWindow ?? 131072, maxTokens: settings.maxTokens ?? 8192 };
+    contextWindow: settings.contextWindow ?? contextWindowFor(settings).contextWindow, maxTokens: settings.maxTokens ?? 8192 };
   // Custom model IDs have no catalog capabilities. An explicit selection opts
   // into the standard effort vocabulary; the default leaves provider defaults intact.
   const effort = settings.reasoningEffort;

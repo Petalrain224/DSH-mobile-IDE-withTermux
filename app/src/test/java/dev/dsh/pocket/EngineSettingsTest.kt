@@ -12,6 +12,17 @@ class EngineSettingsTest {
         assertEquals("existing", settings.model)
     }
 
+    @Test fun contextWindowModeSurvivesOldJsonAndManualRoundTrip() {
+        val old = EngineSettings.from(JSONObject().put("model", "existing"))
+        assertEquals("auto", old.contextWindowMode)
+        val custom = EngineSettings(protocol = "openai-chat", baseUrl = "https://example.test/v1",
+            contextWindow = 200000, contextWindowMode = "manual")
+        assertEquals(200000, custom.effectiveContextWindow)
+        assertEquals("manual", EngineSettings.from(custom.json()).contextWindowMode)
+        assertEquals(131072, EngineSettings(protocol = "openai-chat", baseUrl = "https://example.test/v1",
+            contextWindowMode = "auto").effectiveContextWindow)
+    }
+
     @Test fun savedPresetsRetainSeparateReasoningSelections() {
         val high = EngineSettings(model = "one", protocol = "openai-chat", reasoningEffort = "high")
         val low = EngineSettings(model = "two", reasoningEffort = "low")

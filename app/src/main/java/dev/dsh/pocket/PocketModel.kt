@@ -30,7 +30,10 @@ data class Shortcut(val label: String, val path: String, val available: Boolean,
 data class Attachment(val name: String, val mimeType: String, val data: String = "", val path: String = "",
                       val id: String = UUID.randomUUID().toString())
 
-data class InstalledPlugin(val name: String, val version: String, val source: String)
+data class InstalledPlugin(val name: String, val version: String, val source: String,
+                           val scope: String = "global", val description: String = "",
+                           val enabled: Boolean = true, val toggleable: Boolean = false,
+                           val reason: String = "")
 
 data class PluginInstallJob(val id: String, val spec: String, val status: String,
                             val log: String = "", val error: String = "", val profile: String = "")
@@ -58,7 +61,8 @@ data class PocketState(
     val discovered: List<String> = emptyList(), val probing: Boolean = false,
     /** Official DSH capability switches exposed by the bridge. */
     val features: List<FeatureItem> = emptyList(), val featuresLoading: Boolean = false,
-    val featureSaving: String? = null, val featuresError: String? = null,
+    val featureSaving: String? = null, val featurePending: Set<String> = emptySet(),
+    val featuresError: String? = null,
     /** DeepSeek account balance. Only official DeepSeek endpoints are queried. */
     val balance: DeepSeekBalance? = null, val balanceLoading: Boolean = false, val balanceError: String? = null,
     /** Prompt-level agent presets and the SDK profile selected in the engine card. */
@@ -67,6 +71,7 @@ data class PocketState(
     /** Installed DSH profile dependencies and the asynchronous plugin installer. */
     val plugins: List<InstalledPlugin> = emptyList(), val pluginsLoading: Boolean = false,
     val pluginsError: String? = null, val pluginJob: PluginInstallJob? = null,
+    val continuationPending: Set<String> = emptySet(),
 )
 
 class PocketModel(application: Application) : AndroidViewModel(application) {
@@ -140,7 +145,8 @@ class PocketModel(application: Application) : AndroidViewModel(application) {
 
     private fun featureItems(body: JSONObject): List<FeatureItem> = body.objects("items").map { item ->
         FeatureItem(item.string("id"), item.string("name"), item.string("description"),
-            item.optBoolean("enabled", false))
+            item.optBoolean("enabled", false), item.string("scope", "session"),
+            item.optBoolean("toggleable", true), item.string("reason"))
     }
 
     /** Read the bridge's official-plugin switches when the Environment page opens. */
@@ -162,25 +168,37 @@ class PocketModel(application: Application) : AndroidViewModel(application) {
 
     /** Toggle one official capability. The bridge restarts the engine on the next prompt. */
     fun setFeature(id: String, enabled: Boolean) {
-        if (state.value.featureSaving != null) return
-        mutable.update { it.copy(featureSaving = id, featuresError = null) }
+        if (id in state.value.featurePending) return
+        val before = state.value.features.firstOrNull { it.id == id }?.enabled
+        // Optimistic update keeps the switch itself mounted. Replacing it with a
+        // spinner caused the visible flash when a toggle was tapped.
+        mutable.update { state -> state.copy(
+            features = state.features.map { if (it.id == id) it.copy(enabled = enabled) else it },
+            featurePending = state.featurePending + id, featureSaving = id, featuresError = null) }
         viewModelScope.launch {
             try {
                 val body = withContext(Dispatchers.IO) {
                     api.call("features", "POST", JSONObject().put("id", id).put("enabled", enabled))
                 }
                 mutable.update { state ->
-                    // If the list was not loaded before, use the server's authoritative copy.
                     val next = if (state.features.isEmpty()) featureItems(body) else state.features.map {
                         if (it.id == id) it.copy(enabled = enabled) else it
                     }
-                    state.copy(features = next, featureSaving = null)
+                    state.copy(features = next, featurePending = state.featurePending - id,
+                        featureSaving = state.featurePending.minus(id).firstOrNull())
                 }
             } catch (e: CancellationException) {
-                mutable.update { it.copy(featureSaving = null) }
+                mutable.update { state -> state.copy(
+                    features = state.features.map { if (it.id == id && before != null) it.copy(enabled = before) else it },
+                    featurePending = state.featurePending - id,
+                    featureSaving = state.featurePending.minus(id).firstOrNull()) }
                 throw e
             } catch (e: Exception) {
-                mutable.update { it.copy(featureSaving = null, featuresError = e.message ?: tr("插件设置失败")) }
+                mutable.update { state -> state.copy(
+                    features = state.features.map { if (it.id == id && before != null) it.copy(enabled = before) else it },
+                    featurePending = state.featurePending - id,
+                    featureSaving = state.featurePending.minus(id).firstOrNull(),
+                    featuresError = e.message ?: tr("插件设置失败")) }
             }
         }
     }
@@ -193,7 +211,9 @@ class PocketModel(application: Application) : AndroidViewModel(application) {
             try {
                 val body = withContext(Dispatchers.IO) { api.call("plugins") }
                 val items = body.objects("items").map {
-                    InstalledPlugin(it.string("name"), it.string("version"), it.string("source", "third-party"))
+                    InstalledPlugin(it.string("name"), it.string("version"), it.string("source", "third-party"),
+                        it.string("scope", "global"), it.string("description"),
+                        it.optBoolean("enabled", true), it.optBoolean("toggleable", false), it.string("reason"))
                 }
                 mutable.update { it.copy(plugins = items, pluginsLoading = false) }
             } catch (e: CancellationException) {
@@ -336,6 +356,12 @@ class PocketModel(application: Application) : AndroidViewModel(application) {
         it.copy(pendingAttachments = it.pendingAttachments.filterNot { file -> file.id == id })
     }
     fun clearAttachments() = mutable.update { it.copy(pendingAttachments = emptyList()) }
+    suspend fun prepareEditAttachments(context: android.content.Context,
+                                        uris: List<android.net.Uri>): List<Attachment> {
+        val result = ArrayList<Attachment>()
+        for (uri in uris.distinct().take(12)) result += prepareAttachment(context, uri)
+        return result
+    }
     /**
      * Attachments are processed one by one so a bad file does not discard a
      * whole multi-select. Images stay available to the vision model as base64,
@@ -901,12 +927,12 @@ class PocketModel(application: Application) : AndroidViewModel(application) {
         streamCall = call
         cont.invokeOnCancellation { call.cancel() }
     }
-    private suspend fun submitPrompt(prompt: String) {
+    private suspend fun submitPrompt(prompt: String, files: List<Attachment> = state.value.pendingAttachments,
+                                     clearPending: Boolean = true) {
         val current = state.value
         val chat = current.chat ?: return
         val settings = current.settings
         val phone = PhoneControl.grant()
-        val files = current.pendingAttachments
         val attachments = org.json.JSONArray().apply {
             files.forEach { file -> put(JSONObject().put("name", file.name).put("mimeType", file.mimeType)
                 .put("path", file.path).apply { if (file.data.isNotBlank()) put("data", file.data) }) }
@@ -916,7 +942,8 @@ class PocketModel(application: Application) : AndroidViewModel(application) {
         val body = JSONObject().put("prompt", prompt)
             .put("model", settings.model).put("provider", settings.route).put("apiKey", settings.apiKey)
             .put("protocol", settings.protocol).put("autoVersion", settings.autoVersion)
-            .put("contextWindow", settings.contextWindow).put("maxTokens", settings.maxTokens)
+            .put("contextWindow", settings.effectiveContextWindow).put("maxTokens", settings.maxTokens)
+            .put("contextWindowMode", settings.contextWindowMode)
             .put("reasoningEffort", settings.reasoningEffort)
             .put("phone", phone).put("vision", settings.vision)
             .put("baseUrl", settings.baseUrl).put("allowExecution", true).put("attachments", attachments)
@@ -927,9 +954,8 @@ class PocketModel(application: Application) : AndroidViewModel(application) {
         mutable.update { state -> if (accepts(state.chat, value)) state.copy(chat = value) else state }
         // The accessibility service keeps a small overlay in front of whatever app it
         // drives; nothing has to be pulled down to see that DSH is working.
-        clearAttachments()
+        if (clearPending) clearAttachments()
     }
-
     fun send(prompt: String) = task { submitPrompt(prompt) }
 
     /**
@@ -938,15 +964,17 @@ class PocketModel(application: Application) : AndroidViewModel(application) {
      * Edit and regenerate both use that path; nothing is silently discarded from
      * project files.
      */
-    fun editAndResend(messageSeq: Int, prompt: String) = task {
+    fun editAndResend(messageSeq: Int, prompt: String,
+                      attachments: List<Attachment>? = null) = task {
         val chat = state.value.chat ?: return@task
         if (prompt.isBlank()) return@task
+        val files = attachments ?: state.value.pendingAttachments
         val value = withContext(Dispatchers.IO) {
             api.call("chats/${chat.getString("id")}/rewind", "POST",
                 JSONObject().put("messageSeq", messageSeq))
         }
         mutable.update { current -> if (accepts(current.chat, value)) current.copy(chat = value) else current }
-        submitPrompt(prompt.trim())
+        submitPrompt(prompt.trim(), files, clearPending = false)
     }
 
     fun regenerate() = task {
@@ -958,7 +986,58 @@ class PocketModel(application: Application) : AndroidViewModel(application) {
                 JSONObject().put("messageSeq", lastUser.messageSeq))
         }
         mutable.update { current -> if (accepts(current.chat, value)) current.copy(chat = value) else current }
-        submitPrompt(lastUser.text)
+        // Regeneration must carry the original attachments with it; the rewind
+        // snapshot itself stays in history so the previous answer can be traced.
+        val attachments = lastUser.attachments.map {
+            Attachment(it.name, it.mimeType, path = it.path)
+        }
+        submitPrompt(lastUser.text, attachments, clearPending = false)
+    }
+    /** Continue the last assistant answer only when the bridge marked it incomplete. */
+    fun continueGeneration(messageId: String) = task {
+        val current = state.value
+        val chat = current.chat ?: return@task
+        if (messageId in current.continuationPending ||
+            current.continuationPending.isNotEmpty()) return@task
+        val settings = current.settings
+        val phone = PhoneControl.grant()
+        val agent = current.agentPresets.firstOrNull { it.id == current.activeAgentPresetId }
+            ?: current.agentPresets.firstOrNull()
+        val body = JSONObject().put("model", settings.model).put("provider", settings.route)
+            .put("apiKey", settings.apiKey).put("protocol", settings.protocol)
+            .put("autoVersion", settings.autoVersion)
+            .put("contextWindow", settings.effectiveContextWindow)
+            .put("contextWindowMode", settings.contextWindowMode)
+            .put("maxTokens", settings.maxTokens).put("reasoningEffort", settings.reasoningEffort)
+            .put("phone", phone).put("vision", settings.vision).put("baseUrl", settings.baseUrl)
+            .put("allowExecution", true)
+        if (agent != null) body.put("agentPreset", agent.json())
+        mutable.update { it.copy(continuationPending = it.continuationPending + messageId) }
+        try {
+            val value = withContext(Dispatchers.IO) {
+                api.call("chats/${chat.getString("id")}/continue", "POST", body)
+            }
+            mutable.update { state ->
+                if (accepts(state.chat, value)) state.copy(chat = value,
+                    continuationPending = state.continuationPending - messageId) else
+                    state.copy(continuationPending = state.continuationPending - messageId)
+            }
+        } catch (e: CancellationException) {
+            mutable.update { it.copy(continuationPending = it.continuationPending - messageId) }
+            throw e
+        } catch (e: Exception) {
+            mutable.update { it.copy(continuationPending = it.continuationPending - messageId) }
+            throw e
+        }
+    }
+    /** Bring back a branch archived before an edit, keeping the current branch in history too. */
+    fun restoreHistory(historyId: String) = task {
+        val chat = state.value.chat ?: return@task
+        val value = withContext(Dispatchers.IO) {
+            api.call("chats/${chat.getString("id")}/restore", "POST",
+                JSONObject().put("historyId", historyId))
+        }
+        mutable.update { current -> if (accepts(current.chat, value)) current.copy(chat = value) else current }
     }
     fun stop() = task {
         // Stopping kills the engine, so no turn/end will arrive to retract the notice.

@@ -28,16 +28,32 @@ export class Plugins {
     const manifest = readJson(path.join(dir, 'package.json'), null);
     const dependencies = manifest?.dependencies && typeof manifest.dependencies === 'object'
       ? Object.entries(manifest.dependencies).map(([name, version]) => ({
-        name,
-        version: String(version),
-        source: name.startsWith('@deepseek-ai/') ? 'official' : 'third-party',
-      })).sort((a, b) => a.name.localeCompare(b.name))
-      : [];
+        name, version: String(version), source: name.startsWith('@deepseek-ai/') ? 'official' : 'third-party',
+        scope: 'global', enabled: true, toggleable: false,
+      })) : [];
+    // The SDK runtime bundles the official packages. Merge their real manifests
+    // into the inventory; an absent runtime (unit tests) deliberately leaves the
+    // profile-only result unchanged.
+    const officialRoot = path.join(this.stateDir, 'runtime', 'node_modules', '@deepseek-ai');
+    const seen = new Set(dependencies.map(item => item.name));
+    if (fs.existsSync(officialRoot)) {
+      for (const entry of fs.readdirSync(officialRoot, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const packageDir = path.join(officialRoot, entry.name);
+        const info = readJson(path.join(packageDir, 'package.json'), null);
+        if (!info?.name || seen.has(info.name)) continue;
+        seen.add(info.name);
+        dependencies.push({
+          name: String(info.name), version: String(info.version || ''), source: 'official',
+          scope: 'global', enabled: true, toggleable: false,
+          description: String(info.description || '随 DSH 运行时安装的官方全局插件'),
+          reason: '全局运行时依赖，需随引擎版本管理，不能在会话内单独开关。',
+        });
+      }
+      dependencies.sort((a, b) => a.name.localeCompare(b.name));
+    }
     return {
-      profile,
-      profilePath: dir,
-      manifestFound: Boolean(manifest),
-      items: dependencies,
+      profile, profilePath: dir, manifestFound: Boolean(manifest), items: dependencies,
       disclaimer: t('第三方插件由 DSH 官方插件命令安装；其兼容性与安全性由插件作者负责，本应用不提供兼容性兜底。'),
     };
   }

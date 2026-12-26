@@ -99,7 +99,7 @@ export function createBridge({ stateDir, token, dshOptions = {} }) {
       const body = method === 'POST' ? await bodyOf(req) : {};
       let result;
       if (method === 'POST' && parts[1] === 'providers' && parts[2] === 'models') result = await listModels(connectionSettings(body));
-      else if (method === 'GET' && parts[1] === 'health') result = { version: '0.7.0', bridge: '0.7.0',
+      else if (method === 'GET' && parts[1] === 'health') result = { version: '0.7.1', bridge: '0.7.1',
         platform: process.platform, arch: process.arch, home: os.homedir(), prefix: process.env.PREFIX || '',
         node: process.version, python: !!(executable('python3') || executable('python')),
         dsh: chats.dshBin(), dshProfile: chats.engineMode, engine: chats.engineStatus(),
@@ -150,11 +150,13 @@ export function createBridge({ stateDir, token, dshOptions = {} }) {
         result = chats.delta(parts[2], raw === null ? undefined : Number(raw));
       }
       else if (method === 'POST' && parts[1] === 'chats' && parts[3] === 'prompt') result = await chats.prompt(parts[2], body);
+      else if (method === 'POST' && parts[1] === 'chats' && parts[3] === 'continue') result = chats.continue(parts[2], body);
       else if (method === 'POST' && parts[1] === 'chats' && parts[3] === 'stop') result = chats.stop(parts[2]);
       else if (method === 'POST' && parts[1] === 'chats' && parts[3] === 'resume') result = chats.resume(parts[2]);
       else if (method === 'POST' && parts[1] === 'chats' && parts[3] === 'star') result = chats.star(parts[2], body.starred);
       else if (method === 'POST' && parts[1] === 'chats' && parts[3] === 'title') result = chats.rename(parts[2], body.title);
       else if (method === 'POST' && parts[1] === 'chats' && parts[3] === 'rewind') result = chats.rewind(parts[2], body.messageSeq);
+      else if (method === 'POST' && parts[1] === 'chats' && parts[3] === 'restore') result = chats.restoreHistory(parts[2], body.historyId);
       else if (method === 'GET' && parts[1] === 'features') result = chats.features.list();
       else if (method === 'POST' && parts[1] === 'features') result = chats.features.set(body.id, body.enabled);
       else if (method === 'DELETE' && parts[1] === 'chats' && parts[2]) result = chats.remove(parts[2]);

@@ -50,12 +50,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.json.JSONObject
 
-private val Accent = Color(0xFF2563EB)
-private val Muted = Color(0xFF64748B)
-private val Faint = Color(0xFF94A3B8)
-
 /** One attachment retained on a user message and rendered above its text. */
 data class ChatAttachment(val name: String, val mimeType: String, val path: String)
+
+/** One retained answer snapshot: current/interrupted/max-tokens/continued. */
+data class MessageVersionInfo(val text: String, val status: String = "complete",
+                              val finishReason: String = "", val reason: String = "")
 
 /**
  * One visible row of the transcript. Thinking and tool events stay independent
@@ -66,7 +66,10 @@ sealed interface Timeline {
     val seq: Int
     data class Bubble(override val seq: Int, val messageSeq: Int, val messageId: String,
                       val role: String, val text: String,
-                      val attachments: List<ChatAttachment> = emptyList()) : Timeline
+                      val attachments: List<ChatAttachment> = emptyList(),
+                      val status: String = "complete", val finishReason: String = "",
+                      val versions: List<String> = emptyList(),
+                      val versionDetails: List<MessageVersionInfo> = emptyList()) : Timeline
     data class Thinking(override val seq: Int, val turn: Int, val text: String) : Timeline
     data class Tool(override val seq: Int, val turn: Int, val call: ToolCall) : Timeline
 }
@@ -209,8 +212,18 @@ fun buildTimeline(chat: JSONObject): List<Timeline> {
                         }
                     }.filter { it.path.isNotBlank() }
                 }.orEmpty()
+                val versionDetails = message.optJSONArray("versions")?.let { array ->
+                    (0 until array.length()).mapNotNull { index ->
+                        array.optJSONObject(index)?.let {
+                            MessageVersionInfo(it.string("text"), it.string("status", "complete"),
+                                it.string("finishReason"), it.string("reason"))
+                        }
+                    }
+                }.orEmpty()
+                val versions = versionDetails.map { it.text }
                 timeline.add(Timeline.Bubble(++row, message.optInt("seq", 0), message.string("id"),
-                    role, message.string("text"), attachments))
+                    role, message.string("text"), attachments, message.string("status", "complete"),
+                    message.string("finishReason"), versions, versionDetails))
             }
             continue
         }
@@ -267,26 +280,30 @@ fun groupTimeline(items: List<Timeline>): List<TimelineGroup> {
 
 @Composable
 fun TimelineGroupRow(group: TimelineGroup, running: Boolean, interactionsEnabled: Boolean = true,
-                     canRegenerate: Boolean = false,
+                     canRegenerate: Boolean = false, continuationPending: Set<String> = emptySet(),
                      onEdit: (Timeline.Bubble) -> Unit = {}, onRegenerate: (Timeline.Bubble) -> Unit = {},
+                     onContinue: (Timeline.Bubble) -> Unit = {}, onShowVersions: (Timeline.Bubble) -> Unit = {},
                      onOpenAttachment: (ChatAttachment) -> Unit = {}) {
     when (group) {
         is TimelineGroup.Bubble -> BubbleRow(group.item, interactionsEnabled,
             canRegenerate = canRegenerate,
             onEdit = { onEdit(group.item) }, onRegenerate = { onRegenerate(group.item) },
-            onOpenAttachment = onOpenAttachment)
+            onContinue = { onContinue(group.item) }, onShowVersions = { onShowVersions(group.item) },
+            continuationPending = continuationPending, onOpenAttachment = onOpenAttachment)
         is TimelineGroup.Steps -> StepsCard(group, running)
     }
 }
 
 @Composable
 private fun BubbleRow(item: Timeline.Bubble, interactionsEnabled: Boolean, canRegenerate: Boolean,
-                      onEdit: () -> Unit, onRegenerate: () -> Unit,
+                      onEdit: () -> Unit, onRegenerate: () -> Unit, onContinue: () -> Unit,
+                      onShowVersions: () -> Unit, continuationPending: Set<String>,
                       onOpenAttachment: (ChatAttachment) -> Unit) {
     val user = item.role == "user"
+    val colors = LocalPocketColors.current
     Row(Modifier.fillMaxWidth(), horizontalArrangement = if (user) Arrangement.End else Arrangement.Start) {
-        Surface(color = if (user) Color(0xFFE8EFFF) else Color.White, shape = RoundedCornerShape(18.dp),
-            border = if (user) null else BorderStroke(1.dp, Color(0xFFE8EDF5)),
+        Surface(color = if (user) colors.userBubble else colors.assistantBubble, shape = RoundedCornerShape(18.dp),
+            border = if (user) null else BorderStroke(1.dp, colors.assistantBorder),
             modifier = Modifier.widthIn(max = 740.dp)) {
             Column(Modifier.padding(horizontal = 18.dp, vertical = 15.dp)) {
                 if (item.attachments.isNotEmpty()) {
@@ -298,9 +315,19 @@ private fun BubbleRow(item: Timeline.Bubble, interactionsEnabled: Boolean, canRe
                     }
                 }
                 Text(if (user) tr("你") else "DSH", style = MaterialTheme.typography.labelMedium,
-                    color = if (user) Accent else Muted, modifier = Modifier.padding(bottom = 6.dp))
+                    color = if (user) colors.primary else colors.textSecondary,
+                    modifier = Modifier.padding(bottom = 6.dp))
                 MarkdownText(item.text, style = MaterialTheme.typography.bodyLarge)
-                if (interactionsEnabled && (user || canRegenerate)) {
+                if (!user && item.versions.size > 1) Text(tr("回答记录 · ") + item.versions.size +
+                    tr(" 个版本 · 点击查看"), style = MaterialTheme.typography.labelSmall,
+                    color = colors.textSecondary,
+                    modifier = Modifier.padding(top = 6.dp).clickable(onClick = onShowVersions))
+                if (!user && item.status != "complete" && !interactionsEnabled) Text(
+                    tr("输出中断 · ") + (item.finishReason.ifBlank { item.status }),
+                    style = MaterialTheme.typography.labelSmall, color = colors.warning,
+                    modifier = Modifier.padding(top = 6.dp))
+                if (interactionsEnabled && (!user && item.status != "complete" && item.text.isNotBlank() ||
+                        user || canRegenerate)) {
                     Row(Modifier.padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                         if (user) TextButton(onClick = onEdit, contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp, vertical = 0.dp)) {
                             Icon(Icons.Outlined.Edit, null, modifier = Modifier.size(15.dp))
@@ -310,6 +337,14 @@ private fun BubbleRow(item: Timeline.Bubble, interactionsEnabled: Boolean, canRe
                             contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp, vertical = 0.dp)) {
                             Icon(Icons.Outlined.Refresh, null, modifier = Modifier.size(15.dp))
                             Text(tr("重新生成"), style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(start = 4.dp))
+                        }
+                        if (!user && item.status != "complete" && item.text.isNotBlank()) TextButton(
+                            enabled = item.messageId !in continuationPending,
+                            onClick = onContinue,
+                            contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp, vertical = 0.dp)) {
+                            Icon(Icons.Outlined.PlayArrow, null, modifier = Modifier.size(15.dp))
+                            Text(tr("继续生成"), style = MaterialTheme.typography.labelSmall,
+                                modifier = Modifier.padding(start = 4.dp))
                         }
                     }
                 }
@@ -321,18 +356,19 @@ private fun BubbleRow(item: Timeline.Bubble, interactionsEnabled: Boolean, canRe
 @Composable
 private fun AttachmentCard(attachment: ChatAttachment, onClick: () -> Unit) {
     val image = attachment.mimeType.startsWith("image/")
-    Surface(color = Color(0x14000000), shape = RoundedCornerShape(10.dp),
-        border = BorderStroke(1.dp, Color(0x16000000)), modifier = Modifier.fillMaxWidth().clickable(onClick = onClick)) {
+    val colors = LocalPocketColors.current
+    Surface(color = colors.attachmentBg, shape = RoundedCornerShape(10.dp),
+        border = BorderStroke(1.dp, colors.attachmentBorder), modifier = Modifier.fillMaxWidth().clickable(onClick = onClick)) {
         Row(Modifier.padding(horizontal = 10.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             Icon(if (image) Icons.Outlined.Image else Icons.Outlined.InsertDriveFile, null,
-                tint = Accent, modifier = Modifier.size(18.dp))
+                tint = colors.primary, modifier = Modifier.size(18.dp))
             Column(Modifier.padding(start = 8.dp).weight(1f)) {
                 Text(attachment.name, maxLines = 1, overflow = TextOverflow.Ellipsis,
                     style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
                 Text(if (image) tr("图片 · 点击预览") else tr("文件 · 点击打开"),
-                    style = MaterialTheme.typography.labelSmall, color = Muted)
+                    style = MaterialTheme.typography.labelSmall, color = colors.textSecondary)
             }
-            Icon(Icons.Outlined.ExpandMore, tr("打开附件"), tint = Faint,
+            Icon(Icons.Outlined.ExpandMore, tr("打开附件"), tint = colors.textFaint,
                 modifier = Modifier.size(17.dp))
         }
     }
@@ -341,27 +377,19 @@ private fun AttachmentCard(attachment: ChatAttachment, onClick: () -> Unit) {
 @Composable
 private fun StepsCard(group: TimelineGroup.Steps, running: Boolean) {
     var open by remember(group.seq) { mutableStateOf(false) }
-    // Failure is the stronger signal: red wins over the orange privilege hint.
-    val background = when {
-        group.failed -> Color(0xFFFFF1F2)
-        group.privileged -> Color(0xFFFFF7ED)
-        else -> Color.White
-    }
-    val border = when {
-        group.failed -> Color(0xFFFECACA)
-        group.privileged -> Color(0xFFFED7AA)
-        else -> Color(0xFFE5EAF1)
-    }
+    val colors = LocalPocketColors.current
+    // The group card stays neutral. Status colours belong to the individual step
+    // cards inside it, so one su/sudo or failed command does not tint the whole run.
     val notes = buildList {
         if (group.failed) add(if (group.exitCodes.isEmpty()) tr("失败") else tr("退出码 ") + group.exitCodes.joinToString("/"))
         if (group.privileged) add(tr("su/sudo"))
     }
-    Surface(color = background, shape = RoundedCornerShape(14.dp), border = BorderStroke(1.dp, border),
+    Surface(color = colors.surface, shape = RoundedCornerShape(14.dp), border = BorderStroke(1.dp, colors.border),
         modifier = Modifier.fillMaxWidth().widthIn(max = 740.dp).clipToBounds()) {
         Column {
             Row(Modifier.fillMaxWidth().clickable { open = !open }.padding(horizontal = 14.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Outlined.Build, null, tint = if (group.failed) Color(0xFFDC2626) else Muted,
+                Icon(Icons.Outlined.Build, null, tint = colors.textSecondary,
                     modifier = Modifier.size(18.dp))
                 Column(Modifier.padding(start = 10.dp).weight(1f)) {
                     Text(tr("执行步骤 · ") + group.items.size + tr(" 项"),
@@ -373,20 +401,22 @@ private fun StepsCard(group: TimelineGroup.Steps, running: Boolean) {
                             is Timeline.Bubble -> ""
                         }
                     }.filter { it.isNotBlank() }.distinct().joinToString(" · "),
-                        style = MaterialTheme.typography.labelSmall, color = Muted,
+                        style = MaterialTheme.typography.labelSmall, color = colors.textSecondary,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 if (running) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
                 if (notes.isNotEmpty()) Text(notes.joinToString(" · "),
                     style = MaterialTheme.typography.labelSmall,
-                    color = if (group.failed) Color(0xFFB91C1C) else Color(0xFFB45309),
+                    color = colors.textSecondary,
                     modifier = Modifier.padding(start = 8.dp, end = 8.dp))
                 Icon(if (open) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
-                    if (open) tr("收起") else tr("展开"), tint = Faint, modifier = Modifier.size(18.dp))
+                    if (open) tr("收起") else tr("展开"), tint = colors.textFaint, modifier = Modifier.size(18.dp))
             }
             if (open) {
-                HorizontalDivider(color = if (group.failed) Color(0xFFFECACA) else Color(0xFFEFF2F7))
-                Column(Modifier.fillMaxWidth().padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                HorizontalDivider(color = colors.divider)
+                Column(Modifier.fillMaxWidth().heightIn(max = 520.dp)
+                    .verticalScroll(rememberScrollState()).padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     group.items.forEachIndexed { index, item ->
                         when (item) {
                             is Timeline.Thinking -> ThinkingCard(item, running && index == group.items.lastIndex)
@@ -406,7 +436,8 @@ private fun ThinkingCard(item: Timeline.Thinking, running: Boolean) {
     Fold(open = open, onToggle = { open = !open }, icon = Icons.Outlined.Psychology,
         title = tr("思考"), subtitle = item.text.lineSequence().firstOrNull().orEmpty(),
         note = "", busy = running) {
-        MarkdownText(item.text, style = MaterialTheme.typography.bodySmall.copy(color = Color(0xFF475569)))
+        MarkdownText(item.text,
+            style = MaterialTheme.typography.bodySmall.copy(color = LocalPocketColors.current.textSecondary))
     }
 }
 
@@ -415,40 +446,49 @@ private fun ToolCard(item: Timeline.Tool, running: Boolean) {
     var open by remember(item.seq) { mutableStateOf(false) }
     val action = actionOf(item.call)
     val privileged = isPrivilegedCommand(commandOf(item.call))
+    val failed = item.call.error || (item.call.exitCode != null && item.call.exitCode != 0)
+    val tone = when {
+        failed -> FoldTone.DANGER
+        privileged -> FoldTone.WARNING
+        else -> FoldTone.NEUTRAL
+    }
     val note = listOfNotNull(
         item.call.exitCode?.let { tr("退出码 ") + it },
         if (privileged) tr("su/sudo") else null,
     ).joinToString(" · ")
     Fold(open = open, onToggle = { open = !open }, icon = actionIcon(action),
         title = actionLabel(action), subtitle = detailOf(item.call), note = note,
-        busy = running && item.call.output.isBlank(),
-        accent = if (item.call.error || (item.call.exitCode != null && item.call.exitCode != 0)) Color(0xFFDC2626) else Muted) {
+        busy = running && item.call.output.isBlank(), tone = tone) {
+        val colors = LocalPocketColors.current
         val command = commandOf(item.call).ifBlank { item.call.arguments }
         if (command.isNotBlank()) {
-            Text(tr("输入"), style = MaterialTheme.typography.labelSmall, color = Muted)
+            Text(tr("输入"), style = MaterialTheme.typography.labelSmall, color = colors.textSecondary)
             CodeBody(command)
         }
         if (item.call.output.isNotBlank()) {
-            Text(tr("输出"), style = MaterialTheme.typography.labelSmall, color = Muted,
+            Text(tr("输出"), style = MaterialTheme.typography.labelSmall, color = colors.textSecondary,
                 modifier = Modifier.padding(top = 8.dp))
-            CodeBody(item.call.output, error = item.call.error || (item.call.exitCode != null && item.call.exitCode != 0))
+            CodeBody(item.call.output, error = failed)
         } else if (running) {
-            Text(tr("等待输出…"), style = MaterialTheme.typography.bodySmall, color = Muted)
+            Text(tr("等待输出…"), style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
         }
     }
 }
 
 @Composable
 private fun CodeBody(text: String, error: Boolean = false) {
-    Surface(color = if (error) Color(0xFF2A1215) else Color(0xFF0F172A), shape = RoundedCornerShape(8.dp),
+    val colors = LocalPocketColors.current
+    Surface(color = if (error) colors.codeErrorBackground else colors.codeBackground, shape = RoundedCornerShape(8.dp),
         modifier = Modifier.fillMaxWidth().padding(top = 4.dp).clipToBounds()) {
         SelectionContainer {
-            Text(text, color = if (error) Color(0xFFFECACA) else Color(0xFFE2E8F0),
+            Text(text, color = if (error) colors.codeErrorText else colors.codeText,
                 fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall,
                 modifier = Modifier.heightIn(max = 280.dp).verticalScroll(rememberScrollState()).padding(10.dp))
         }
     }
 }
+
+private enum class FoldTone { NEUTRAL, WARNING, DANGER }
 
 /**
  * One card and its body. The body is a real Column child: a Box would stack
@@ -456,30 +496,55 @@ private fun CodeBody(text: String, error: Boolean = false) {
  */
 @Composable
 private fun Fold(open: Boolean, onToggle: () -> Unit, icon: ImageVector, title: String,
-                 subtitle: String, note: String, busy: Boolean, accent: Color = Muted,
-                 body: @Composable () -> Unit) {
-    Surface(color = Color.White, shape = RoundedCornerShape(14.dp),
-        border = BorderStroke(1.dp, Color(0xFFE5EAF1)),
+                 subtitle: String, note: String, busy: Boolean, tone: FoldTone = FoldTone.NEUTRAL,
+                 accent: Color? = null, body: @Composable () -> Unit) {
+    val colors = LocalPocketColors.current
+    val background = when (tone) {
+        FoldTone.DANGER -> colors.dangerContainer
+        FoldTone.WARNING -> colors.warningContainer
+        FoldTone.NEUTRAL -> colors.surface
+    }
+    val border = when (tone) {
+        FoldTone.DANGER -> colors.dangerBorder
+        FoldTone.WARNING -> colors.warningBorder
+        FoldTone.NEUTRAL -> colors.border
+    }
+    val accentColor = accent ?: when (tone) {
+        FoldTone.DANGER -> colors.danger
+        FoldTone.WARNING -> colors.warning
+        FoldTone.NEUTRAL -> colors.textSecondary
+    }
+    val dividerColor = when (tone) {
+        FoldTone.DANGER -> colors.dangerBorder
+        FoldTone.WARNING -> colors.warningBorder
+        FoldTone.NEUTRAL -> colors.divider
+    }
+    Surface(color = background, shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(1.dp, border),
         modifier = Modifier.fillMaxWidth().widthIn(max = 740.dp).clipToBounds()) {
         Column {
             Row(Modifier.fillMaxWidth().clickable(onClick = onToggle).padding(horizontal = 14.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically) {
-                Icon(icon, null, tint = accent, modifier = Modifier.size(18.dp))
+                Icon(icon, null, tint = accentColor, modifier = Modifier.size(18.dp))
                 Column(Modifier.padding(start = 10.dp).weight(1f)) {
                     Text(title, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                     if (subtitle.isNotBlank()) Text(subtitle, style = MaterialTheme.typography.labelSmall,
-                        color = Faint, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        color = colors.textFaint, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 if (busy) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
                 if (note.isNotBlank()) Text(note, style = MaterialTheme.typography.labelSmall,
-                    color = accent, modifier = Modifier.padding(start = 8.dp, end = 8.dp))
+                    color = accentColor, modifier = Modifier.padding(start = 8.dp, end = 8.dp))
                 Icon(if (open) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
-                    if (open) tr("收起") else tr("展开"), tint = Faint, modifier = Modifier.size(18.dp))
+                    if (open) tr("收起") else tr("展开"), tint = colors.textFaint, modifier = Modifier.size(18.dp))
             }
             if (open) {
-                HorizontalDivider(color = Color(0xFFEFF2F7))
-                Column(Modifier.fillMaxWidth().padding(14.dp)) { body() }
+                HorizontalDivider(color = dividerColor)
+                // One step must not grow beyond roughly one screen. The inner
+                // scroll keeps every line reachable without pushing the whole
+                // transcript off-screen.
+                Column(Modifier.fillMaxWidth().heightIn(max = 480.dp)
+                    .verticalScroll(rememberScrollState()).padding(14.dp)) { body() }
             }
         }
     }

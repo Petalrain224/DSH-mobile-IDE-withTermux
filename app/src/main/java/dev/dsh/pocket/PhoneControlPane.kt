@@ -7,7 +7,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -15,6 +14,7 @@ import androidx.compose.ui.unit.dp
 @Composable
 fun PhoneControlPane() {
     val context = LocalContext.current
+    val colors = LocalPocketColors.current
     val connected by PhoneControl.connected.collectAsState()
     // The binding can change while this pane is on screen (or before it opens),
     // so check the socket whenever it appears rather than trusting a callback.
@@ -81,7 +81,7 @@ fun PhoneChatControl(running: Boolean) {
     val enabled by PhoneControl.enabled.collectAsState()
     val connected by PhoneControl.connected.collectAsState()
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Text(tr("手机控制"), style = MaterialTheme.typography.bodySmall, color = Color(0xFF64748B))
+        Text(tr("手机控制"), style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
         Switch(checked = enabled, onCheckedChange = { PhoneControl.toggle(it) },
             enabled = enabled || (connected && !running), modifier = Modifier.padding(start = 6.dp))
     }

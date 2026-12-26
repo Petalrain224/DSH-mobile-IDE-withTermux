@@ -57,6 +57,42 @@ function messageAttachments(value) {
   }));
 }
 
+function completionStatus(kind) {
+  if (!kind) return 'complete';
+  if (kind === 'completed') return 'complete';
+  if (/\.kind\s*=\s*completed/.test(String(kind))) return 'complete';
+  const value = String(kind);
+  if (/max.?token/i.test(value)) return 'max-tokens';
+  if (/abort|stop|cancel|interrupt/i.test(value)) return 'interrupted';
+  if (/error|fail/i.test(value)) return 'error';
+  return 'interrupted';
+}
+
+function messageVersion(message, index, reason = 'current') {
+  return {
+    id: message.id, index, text: message.text || '', attachments: message.attachments || [],
+    time: message.time || 0, seq: message.seq || 0, role: message.role,
+    status: message.status || 'complete', finishReason: message.finishReason || '', reason,
+  };
+}
+
+/**
+ * Keep the current answer snapshot in `versions` without duplicating it when
+ * only its completion status changes. Appending text (continue generation)
+ * produces a new version, so every visible stage remains recoverable.
+ */
+function recordVersion(message, reason = 'current') {
+  const versions = Array.isArray(message.versions) ? message.versions : [];
+  const snapshot = messageVersion(message, versions.length || 1, reason);
+  const last = versions[versions.length - 1];
+  if (last && last.text === snapshot.text) {
+    versions[versions.length - 1] = { ...snapshot, index: versions.length || 1 };
+  } else {
+    versions.push({ ...snapshot, index: versions.length + 1 });
+  }
+  message.versions = versions;
+}
+
 export class DshSessions {
   constructor(stateDir, options = {}) {
     this.stateDir = stateDir;
@@ -73,8 +109,18 @@ export class DshSessions {
       const data = readJson(path.join(dir, name));
       if (!data?.id) continue;
       const item = { ...data, status: 'archived', starred: data.starred === true,
-        engineSessionId: data.engineSessionId || data.id,
+        engineSessionId: data.engineSessionId || data.id, activeAssistantId: null, continuationOf: null,
         process: null, pending: new Map(), listeners: new Set(), generation: 0, runId: 0, requestId: 0, disposed: false };
+      // Old chats predate answer status/version metadata. Treat their answers as
+      // complete so opening an upgraded chat does not show a false Continue button.
+      for (const message of item.messages || []) {
+        if (!['complete', 'streaming', 'interrupted', 'max-tokens', 'error'].includes(message.status)) {
+          message.status = 'complete';
+        }
+        if (!Array.isArray(message.versions) || message.versions.length === 0) {
+          message.versions = [messageVersion(message, 1, 'legacy')];
+        }
+      }
       this.sequence(item);
       this.sessions.set(data.id, item);
     }
@@ -144,7 +190,7 @@ export class DshSessions {
   create(workspace) {
     const item = { id: `pocket-${crypto.randomUUID()}`, workspaceId: workspace.id, cwd: workspace.path,
       title: t('新会话'), messages: [], events: [], seq: 0, status: 'ready', revision: 0, createdAt: Date.now(), starred: false,
-      engineSessionId: null,
+      engineSessionId: null, activeAssistantId: null, continuationOf: null,
       pending: new Map(), listeners: new Set(), process: null, generation: 0, runId: 0, requestId: 0, disposed: false };
     item.engineSessionId = item.id;
     this.sessions.set(item.id, item);
@@ -212,14 +258,72 @@ export class DshSessions {
     if (!target) throw new ApiError(404, t('找不到要修改的用户消息'));
     const keptMessages = (item.messages || []).filter(message => message.seq < seq);
     const keptEvents = (item.events || []).filter(event => event.seq < seq);
+    const removedMessages = (item.messages || []).filter(message => message.seq >= seq);
+    const removedEvents = (item.events || []).filter(event => event.seq >= seq);
+    // Keep an immutable copy before truncation. This is the source for the
+    // transcript's edit history and lets an interrupted answer be recovered.
+    item.history = Array.isArray(item.history) ? item.history : [];
+    item.history.push({
+      id: crypto.randomUUID(), kind: 'rewind', time: Date.now(), reason: 'edit-or-regenerate',
+      messageSeq: seq, messages: removedMessages, events: removedEvents,
+    });
+    if (item.history.length > 200) item.history.splice(0, item.history.length - 200);
     item.replayContext = this.replayContext(keptMessages, keptEvents);
     item.messages = keptMessages;
     item.events = keptEvents;
     item.status = 'ready';
     item.error = undefined;
+    item.activeAssistantId = null;
+    item.continuationOf = null;
     item.receipt = null;
     item.consumed = false;
     item.notificationBuffer = [];
+    item.engineSessionId = `pocket-${crypto.randomUUID()}`;
+    this.terminate(item);
+    this.touch(item);
+    this.flush(item);
+    return this.snapshot(item);
+  }
+
+  /**
+   * Restore a branch that was archived by an edit/regenerate rewind. The branch
+   * currently on screen is archived first, so a restore is itself reversible.
+   */
+  restoreHistory(id, historyId) {
+    const item = this.get(id);
+    if (item.status === 'running') throw new ApiError(409, t('请先停止当前任务，再恢复历史记录'));
+    const entry = (item.history || []).find(value => value.id === historyId);
+    if (!entry || entry.kind !== 'rewind' || !Array.isArray(entry.messages)) {
+      throw new ApiError(404, t('找不到可恢复的历史记录'));
+    }
+    const firstSeq = Math.min(entry.messageSeq || Infinity,
+      ...entry.messages.map(message => message.seq || 0).filter(Boolean),
+      ...(entry.events || []).map(event => event.seq || 0).filter(Boolean));
+    if (!Number.isFinite(firstSeq) || firstSeq <= 0) throw new ApiError(400, t('历史记录不完整'));
+    item.history = Array.isArray(item.history) ? item.history : [];
+    item.history.push({
+      id: crypto.randomUUID(), kind: 'restore', time: Date.now(), reason: 'restore-branch',
+      messageSeq: firstSeq,
+      messages: (item.messages || []).filter(message => message.seq >= firstSeq),
+      events: (item.events || []).filter(event => event.seq >= firstSeq),
+    });
+    if (item.history.length > 200) item.history.splice(0, item.history.length - 200);
+    item.messages = [
+      ...(item.messages || []).filter(message => message.seq < firstSeq),
+      ...entry.messages.map(message => ({ ...message })),
+    ].sort((a, b) => (a.seq || 0) - (b.seq || 0));
+    item.events = [
+      ...(item.events || []).filter(event => event.seq < firstSeq),
+      ...(entry.events || []).map(event => ({ ...event })),
+    ].sort((a, b) => (a.seq || 0) - (b.seq || 0));
+    item.replayContext = this.replayContext(item.messages, item.events);
+    item.status = 'ready';
+    item.error = undefined;
+    item.receipt = null;
+    item.consumed = false;
+    item.notificationBuffer = [];
+    item.activeAssistantId = null;
+    item.continuationOf = null;
     item.engineSessionId = `pocket-${crypto.randomUUID()}`;
     this.terminate(item);
     this.touch(item);
@@ -268,7 +372,8 @@ export class DshSessions {
   snapshot(item) {
     const { id, workspaceId, cwd, title, messages, events, seq, status, revision, createdAt, error, starred, metrics, engineSessionId } = item;
     return { id, workspaceId, cwd, title, titleEdited: item.titleEdited === true, messages, events, seq, status,
-      revision, createdAt, error, starred: starred === true, metrics, engineSessionId };
+      revision, createdAt, error, starred: starred === true, metrics, engineSessionId,
+      history: item.history || [] };
   }
   list(workspaceId) {
     return [...this.sessions.values()].filter(s => !workspaceId || s.workspaceId === workspaceId)
@@ -318,6 +423,7 @@ export class DshSessions {
   }
   fail(item, error) {
     if (item.disposed || item.status === 'stopped' || item.status === 'archived') return;
+    this.finishActiveAssistant(item, 'error', 'runtime-error');
     item.status = 'error';
     item.error = this.redact(item, error.message || String(error));
     this.touch(item);
@@ -371,6 +477,7 @@ export class DshSessions {
     env.HOME = path.resolve(this.stateDir, '../../..');
     env.POCKET_API_KEY = item.apiKey;
     env.DEEPSEEK_API_KEY = item.apiKey;
+    env.DSH_CONTEXT_WINDOW = String(settings.contextWindow);
     // sdk-minimal reads this as the complete persona. An empty prompt keeps the
     // official default instead of leaking a stale parent-process value.
     const systemPrompt = typeof item.agentPreset?.prompt === 'string' ? item.agentPreset.prompt.trim() : '';
@@ -434,6 +541,7 @@ export class DshSessions {
     });
     const response = await this.request(item, 'initialize', { cwd: item.cwd,
       provider: settings.provider, model: text(settings.model, t('模型名称'), 200), maxTokens: settings.maxTokens ?? 8192,
+      contextWindow: settings.contextWindow,
       ...(settings.reasoningEffort ? { reasoningEffort: settings.reasoningEffort } : {}) });
     if (response?.serverInfo?.name !== 'deepseek-harness-sdk-runtime') throw new Error(t('DSH SDK 版本不兼容'));
   }
@@ -441,6 +549,17 @@ export class DshSessions {
     fetch('http://127.0.0.1:' + item.phonePort + '/phone', { method: 'POST',
       headers: { Authorization: 'Bearer ' + item.phoneToken, 'Content-Type': 'application/json' },
       body: JSON.stringify({ action: 'finished' }), signal: AbortSignal.timeout(3000) }).catch(() => { /* Control may already be off. */ });
+  }
+  /** Mark the in-flight answer as interrupted if the runtime stopped without turn/end. */
+  finishActiveAssistant(item, status, reason) {
+    const id = item.activeAssistantId;
+    item.activeAssistantId = null;
+    if (!id) return;
+    const message = (item.messages || []).find(entry => entry.id === id);
+    if (!message || !String(message.text || '').trim()) return;
+    message.status = status;
+    message.finishReason = reason;
+    recordVersion(message, reason);
   }
   notification(item, frame) {
     const params = frame.params;
@@ -472,17 +591,60 @@ export class DshSessions {
           time: Date.now(), seq: ++item.seq });
         const value = content.filter(c => c.type === 'text').map(c => c.text).join('');
         if (value) {
-          item.messages.push({ id: crypto.randomUUID(), role: 'assistant', text: value, time: Date.now(), seq: ++item.seq });
+          // Continue generation appends to the interrupted answer instead of
+          // creating a second assistant bubble. The earlier partial text stays
+          // in `versions`, so the full answer and its interrupted stage are both
+          // available for later inspection.
+          const continuation = item.continuationOf
+            ? (item.messages || []).find(entry => entry.id === item.continuationOf && entry.role === 'assistant')
+            : null;
+          if (continuation) {
+            continuation.text = continuation.text && !value.startsWith(continuation.text)
+              ? continuation.text + value : value;
+            continuation.status = 'streaming';
+            continuation.finishReason = '';
+            item.activeAssistantId = continuation.id;
+            recordVersion(continuation, 'continued');
+            this.touch(item);
+            return;
+          }
+          const assistant = { id: crypto.randomUUID(), role: 'assistant', text: value, time: Date.now(),
+            seq: ++item.seq, status: 'streaming', finishReason: '', versions: [] };
+          recordVersion(assistant, 'answer');
+          item.messages.push(assistant);
+          item.activeAssistantId = assistant.id;
           // messages had no ceiling at all; a long run grew the snapshot (and every
           // flush) without bound. Keep the tail, which is what the user reads.
           const limit = this.options.maxMessages ?? 500;
-          if (item.messages.length > limit) item.messages.splice(0, item.messages.length - limit);
+          if (item.messages.length > limit) {
+            item.messages.splice(0, item.messages.length - limit);
+            if (!item.messages.some(entry => entry.id === item.activeAssistantId)) item.activeAssistantId = null;
+          }
         }
       }
       if (['tool/call', 'tool/result', 'turn/end', 'assistant/attempt'].includes(event.type)) {
         item.events.push({ type: event.type, data: summarizeEvent(event), time: Date.now(), seq: ++item.seq });
         if (item.events.length > (this.options.maxEvents ?? 300)) item.events.shift();
-        if (event.type === 'turn/end' && event.data?.reason?.kind === 'error') item.error = this.redact(item, JSON.stringify(event.data.reason));
+        if (event.type === 'turn/end') {
+          const reason = event.data?.reason || {};
+          const status = completionStatus(reason.kind);
+          const active = item.activeAssistantId
+            ? (item.messages || []).find(entry => entry.id === item.activeAssistantId)
+            : null;
+          if (active) {
+            if (status !== 'complete') {
+              this.finishActiveAssistant(item, status,
+                reason.kind || reason.message || 'interrupted');
+            } else {
+              active.status = 'complete';
+              active.finishReason = 'completed';
+              item.activeAssistantId = null;
+              recordVersion(active, 'completed');
+            }
+          }
+          item.continuationOf = null;
+          if (reason.kind === 'error') item.error = this.redact(item, JSON.stringify(reason));
+        }
       }
       // The turn is over, however it ended. Tell phone control so it can take its
       // notice down and put the app back in front; the app itself may be gone.
@@ -490,6 +652,9 @@ export class DshSessions {
       if (event.type === 'assistant/message' || event.type.startsWith('tool/') || event.type === 'turn/end') this.touch(item);
     }
     if (frame.method === 'session.status' && params.status === 'idle' && item.consumed) {
+      // If a runtime ends a turn without emitting turn/end, do not leave the
+      // partial answer looking complete. Continue remains available.
+      if (item.activeAssistantId) this.finishActiveAssistant(item, 'interrupted', 'runtime-idle');
       item.status = item.error ? 'error' : 'ready';
       this.touch(item);
     }
@@ -526,10 +691,16 @@ export class DshSessions {
     item.receipt = null;
     item.consumed = false;
     item.notificationBuffer = [];
+    item.activeAssistantId = null;
+    item.continuationOf = typeof body.continueOf === 'string' && body.continueOf ? body.continueOf : null;
     const attachments = messageAttachments(body.attachments);
-    item.messages.push({ id: crypto.randomUUID(), role: 'user', text: body.prompt, time: Date.now(), seq: ++item.seq,
-      ...(attachments.length ? { attachments } : {}) });
-    if (!item.titleEdited && item.title === t('新会话')) item.title = body.prompt.slice(0, 40);
+    if (!item.continuationOf) {
+      const userMessage = { id: crypto.randomUUID(), role: 'user', text: body.prompt, time: Date.now(),
+        seq: ++item.seq, status: 'complete', attachments, versions: [] };
+      recordVersion(userMessage, 'original');
+      item.messages.push(userMessage);
+      if (!item.titleEdited && item.title === t('新会话')) item.title = body.prompt.slice(0, 40);
+    }
     this.touch(item);
     this.flush(item);
     const runId = ++item.runId;
@@ -572,8 +743,45 @@ export class DshSessions {
     })();
     return this.snapshot(item);
   }
+  /**
+   * Continue an interrupted assistant answer in the same durable engine session.
+   * The SDK has no dedicated continue RPC, so the same session receives a tiny
+   * continuation prompt; the old partial message remains in the transcript and
+   * the new answer is linked to it as the next assistant version.
+   */
+  continue(id, body = {}) {
+    const item = this.get(id);
+    if (item.status === 'running') throw new ApiError(409, t('任务仍在运行'));
+    const last = [...(item.messages || [])].reverse().find(message => message.role === 'assistant');
+    if (!last || !String(last.text || '').trim()) throw new ApiError(409, t('没有可继续的模型输出'));
+    if (!last.status || last.status === 'complete') throw new ApiError(409, t('模型输出已正常完成'));
+    if (!body || body.allowExecution !== true) throw new ApiError(403, t('请先允许此会话执行命令和修改文件'));
+    // A stopped runtime has no live handler, but the next prompt resumes the
+    // durable session under DSH_HOME. Reuse the normal prompt path with a
+    // synthetic continuation instruction and carry the final settings.
+    text(body.model, t('模型名称'), 200);
+    const settings = connectionSettings(body);
+    if (!settings.apiKey && !this.options.command) throw new ApiError(400, t('请在环境页保存 API Key'));
+    last.status = last.status || 'interrupted';
+    last.finishReason = last.finishReason || 'interrupted';
+    recordVersion(last, 'before-continue');
+    item.history = Array.isArray(item.history) ? item.history : [];
+    item.history.push({
+      id: crypto.randomUUID(), kind: 'assistant-version', time: Date.now(),
+      messageId: last.id, previous: messageVersion(last, (last.versions?.length || 0), 'before-continue'),
+    });
+    if (item.history.length > 200) item.history.splice(0, item.history.length - 200);
+    const continuation = '请从你上一条被中断的输出结尾处继续生成，不要重复已经输出的内容。';
+    return this.prompt(id, { ...body, prompt: continuation, allowExecution: true,
+      attachments: [], continueOf: last.id });
+  }
+
   stop(id) {
     const item = this.get(id);
+    // Only the answer that belongs to the current run is interrupted. An older
+    // completed answer must never be rewritten by stopping a newer empty run.
+    this.finishActiveAssistant(item, 'interrupted', 'stopped');
+    item.continuationOf = null;
     item.status = 'stopped'; this.touch(item);
     // A stopped run never emits turn/end, so say so directly.
     if (item.phoneToken && item.phonePort) this.phoneFinished(item);
@@ -623,6 +831,8 @@ export class DshSessions {
     this.terminate(item);
     item.status = 'ready';
     item.error = undefined;
+    item.activeAssistantId = null;
+    item.continuationOf = null;
     item.receipt = null;
     item.consumed = false;
     item.notificationBuffer = [];

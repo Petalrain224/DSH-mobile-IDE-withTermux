@@ -63,8 +63,85 @@ const FEATURES = [
   },
 ];
 
+/** The safe custom patches are the only session plugins that can be toggled today. */
+const TOGGLE_MAP = [
+  [/^(web|tool-web)$/i, 'web'],
+  [/^(skill-filesystem|tool-skill)$/i, 'skills'],
+  [/^(delegation|tool-subagent(-.*)?)$/i, 'subagent'],
+  [/^(tool-todo|todo)$/i, 'todo'],
+];
+
+function featureForPlugin(id) {
+  return TOGGLE_MAP.find(([pattern]) => pattern.test(id))?.[1];
+}
+
+function humanize(value) {
+  const name = String(value || '').split('/').pop().replace(/[-_]+/g, ' ').trim();
+  return name ? name.replace(/\b\w/g, letter => letter.toUpperCase()) : '官方插件';
+}
+
+/**
+ * Read the pinned official preset without requiring a YAML dependency. Rows are
+ * close enough to `- id:` / `name:` / `config:` for this tiny, bounded parser;
+ * all values remain display-only unless listed in FEATURES.
+ */
+function readOfficialPlugins(stateDir) {
+  const file = path.join(stateDir, 'runtime', 'node_modules', '@deepseek-ai', 'dsh-web-app',
+    'presets', 'standard.patch.yml');
+  if (!fs.existsSync(file)) return [];
+  const text = fs.readFileSync(file, 'utf8').slice(0, 200_000);
+  const rows = [];
+  let current = null;
+  let inPlugins = false;
+  let pluginsIndent = -1;
+  for (const line of text.split(/\r?\n/)) {
+    if (!inPlugins) {
+      if (/^\s*plugins:\s*$/.test(line)) { inPlugins = true; pluginsIndent = line.search(/\S/); }
+      continue;
+    }
+    if (/^\s*$/.test(line) || line.trim().startsWith('#')) continue;
+    const indent = line.search(/\S/);
+    // A sibling top-level key ends the plugins block.
+    if (indent <= pluginsIndent && !/^\s*-/.test(line)) break;
+    const item = line.match(/^\s*-\s+id:\s*['"]?([^'"]+?)['"]?\s*$/);
+    if (item) {
+      if (current) rows.push(current);
+      current = { id: item[1].trim(), packageName: '', disabled: false, group: false,
+        indent, propertyIndent: indent + 2 };
+      continue;
+    }
+    if (!current || indent !== current.propertyIndent) continue;
+    const name = line.match(/^\s*name:\s*['"]?([^'"]+?)['"]?\s*$/);
+    if (name) current.packageName = name[1].trim();
+    if (/^\s*disabled:\s*(true|!!js\b)/.test(line)) current.disabled = true;
+    if (/^\s*group:\s*true\s*$/.test(line)) current.group = true;
+  }
+  if (current) rows.push(current);
+  return rows.filter((row, index, all) => row.id && all.findIndex(other => other.id === row.id) === index)
+    .map(row => {
+      const featureId = featureForPlugin(row.id);
+      const feature = FEATURES.find(item => item.id === featureId);
+      const packageDescription = row.packageName && row.packageName !== 'cordis:group'
+        ? '官方包 ' + row.packageName : '官方 standard preset 中的插件分组';
+      const reason = feature ? '' : row.disabled
+        ? '此插件在官方 standard preset 中默认禁用，当前 SDK 极简模式不提供独立开关。'
+        : '当前 SDK 极简模式尚未提供安全的独立开关，仅展示官方目录。';
+      return {
+        id: featureId ? feature.id : 'official-' + row.id,
+        sourceId: row.id,
+        name: feature?.name || humanize(row.id),
+        description: feature?.description || packageDescription,
+        scope: 'session',
+        toggleable: Boolean(feature),
+        group: row.group === true,
+        ...(feature ? {} : { reason }),
+      };
+    });
+}
+
 export class DshFeatures {
   constructor(stateDir) {
+    this.stateDir = stateDir;
     this.dir = path.join(stateDir, 'features');
     this.stateFile = path.join(this.dir, 'features.json');
     this.patchFile = path.join(this.dir, 'pocket-features.patch.json');
@@ -77,10 +154,16 @@ export class DshFeatures {
 
   list() {
     return {
+      // The four real switches stay at the head and keep their old ids for
+      // compatibility. The rest is the official preset catalog, clearly marked
+      // non-toggleable instead of inventing unsupported capability flags.
       items: FEATURES.map(feature => ({
-        id: feature.id, name: feature.name, description: feature.description,
-        enabled: this.enabled.has(feature.id),
-      })),
+        id: feature.id, sourceId: feature.id, name: feature.name, description: feature.description,
+        enabled: this.enabled.has(feature.id), scope: 'session', toggleable: true,
+      })).concat(readOfficialPlugins(this.stateDir).filter(item => {
+        const known = FEATURES.some(feature => feature.id === item.id);
+        return !known;
+      }).map(item => ({ ...item, enabled: false }))),
       revision: this.signature(),
     };
   }

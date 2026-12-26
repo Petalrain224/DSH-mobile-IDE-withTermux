@@ -12,7 +12,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import kotlinx.coroutines.Dispatchers
@@ -47,6 +47,7 @@ private fun WebView.attachTerminalCallbacks(callbacks: TerminalCallbacks) {
 @Composable
 fun TerminalPane(id: String, api: BridgeApi, onError: (String) -> Unit, onClose: () -> Unit, modifier: Modifier = Modifier) {
     val scope = rememberCoroutineScope()
+    val colors = LocalPocketColors.current
     val messages = remember(id) { Channel<JSONObject>(Channel.UNLIMITED) }
     var webView by remember(id) { mutableStateOf<WebView?>(null) }
     var ready by remember(id) { mutableStateOf(false) }
@@ -83,17 +84,17 @@ fun TerminalPane(id: String, api: BridgeApi, onError: (String) -> Unit, onClose:
     DisposableEffect(id) {
         onDispose { messages.close(); webView?.removeJavascriptInterface("PocketTerminal"); webView?.destroy() }
     }
-    Column(modifier.background(Color(0xFF111827))) {
+    Column(modifier.background(colors.terminalBackground)) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text("BASH  ·  TERMUX", style = MaterialTheme.typography.labelMedium, color = Color(0xFF94A3B8), modifier = Modifier.padding(top = 14.dp))
-            TextButton(onClick = onClose) { Text(if (exited) tr("重新打开") else tr("结束终端"), color = Color(0xFFCBD5E1)) }
+            Text("BASH  ·  TERMUX", style = MaterialTheme.typography.labelMedium, color = colors.terminalMuted, modifier = Modifier.padding(top = 14.dp))
+            TextButton(onClick = onClose) { Text(if (exited) tr("重新打开") else tr("结束终端"), color = colors.terminalText) }
         }
         AndroidView(modifier = Modifier.weight(1f).fillMaxWidth(), factory = { context ->
             WebView(context).apply {
                 WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG)
                 isFocusable = true
                 isFocusableInTouchMode = true
-                setBackgroundColor(android.graphics.Color.rgb(17, 24, 39))
+                setBackgroundColor(colors.terminalBackground.toArgb())
                 settings.javaScriptEnabled = true
                 settings.allowFileAccess = false
                 settings.allowContentAccess = false
@@ -120,7 +121,7 @@ fun TerminalPane(id: String, api: BridgeApi, onError: (String) -> Unit, onClose:
         Row(Modifier.fillMaxWidth().navigationBarsPadding().padding(4.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
             listOf("ESC" to "\u001b", "TAB" to "\t", "CTRL+C" to "\u0003", "↑" to "\u001b[A", "↓" to "\u001b[B", "←" to "\u001b[D", "→" to "\u001b[C").forEach { (label, key) ->
                 TextButton(onClick = { webView?.evaluateJavascript("window.terminalKey(${JSONObject.quote(key)})", null) }, contentPadding = PaddingValues(4.dp)) {
-                    Text(label, color = Color(0xFFCBD5E1), style = MaterialTheme.typography.labelSmall)
+                    Text(label, color = colors.terminalText, style = MaterialTheme.typography.labelSmall)
                 }
             }
         }

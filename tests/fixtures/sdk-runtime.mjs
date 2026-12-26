@@ -18,6 +18,22 @@ for await (const line of createInterface({ input: process.stdin })) {
     notify('session.status', { status: 'running' });
     send({ id: request.id, result: { messageId } });
     if (contentBlocks[0].text === 'wait') continue;
+    if (contentBlocks[0].text === 'partial') {
+      setTimeout(() => {
+        notify('session.event', { event: { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'partial answer' }] } } } });
+        notify('session.event', { event: { type: 'turn/end', data: { reason: { kind: 'max-tokens' } } } });
+        notify('session.status', { status: 'idle' });
+      }, 30);
+      continue;
+    }
+    if (contentBlocks[0].text.includes('继续生成')) {
+      setTimeout(() => {
+        notify('session.event', { event: { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: ' continued answer' }] } } } });
+        notify('session.event', { event: { type: 'turn/end', data: { reason: { kind: 'completed' } } } });
+        notify('session.status', { status: 'idle' });
+      }, 30);
+      continue;
+    }
     setTimeout(() => {
       send({ method: 'session.event', params: { sessionId: 'child', event: { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'child must not replace root' }] } } } } });
       notify('session.event', { event: { type: 'tool/call', data: { name: 'bash', arguments: { command: 'pwd' } } } });

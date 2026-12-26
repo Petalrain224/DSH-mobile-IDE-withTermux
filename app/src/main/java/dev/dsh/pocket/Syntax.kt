@@ -10,25 +10,57 @@ enum class SyntaxLang {
     SHELL, YAML, TOML, XML, CSS, SQL, RUST, GO, RUBY, PHP, SWIFT, CSHARP, DART, LUA
 }
 
-// A light palette that matches the rest of the app; the viewer is white paper.
-object SyntaxColors {
-    val keyword = Color(0xFFC2185B)
-    val type = Color(0xFF7B1FA2)
-    val string = Color(0xFF2E7D32)
-    val comment = Color(0xFF8A94A6)
-    val number = Color(0xFFB26A00)
-    val annotation = Color(0xFF00796B)
-    val heading = Color(0xFF1D4ED8)
-    val plain = Color(0xFF1F2937)
-}
+/** Syntax colours for one theme. The file viewer supplies a dark palette in dark mode. */
+data class SyntaxPalette(
+    val keyword: Color,
+    val type: Color,
+    val string: Color,
+    val comment: Color,
+    val number: Color,
+    val annotation: Color,
+    val heading: Color,
+    val plain: Color,
+    val searchHit: Color,
+    val searchHitCurrent: Color,
+)
 
-private val KEYWORD_STYLE = SpanStyle(SyntaxColors.keyword)
-private val TYPE_STYLE = SpanStyle(SyntaxColors.type)
-private val STRING_STYLE = SpanStyle(SyntaxColors.string)
-private val COMMENT_STYLE = SpanStyle(SyntaxColors.comment)
-private val NUMBER_STYLE = SpanStyle(SyntaxColors.number)
-private val ANNOTATION_STYLE = SpanStyle(SyntaxColors.annotation)
-private val HEADING_STYLE = SpanStyle(SyntaxColors.heading)
+object SyntaxColors {
+    val light = SyntaxPalette(
+        keyword = Color(0xFFC2185B),
+        type = Color(0xFF7B1FA2),
+        string = Color(0xFF2E7D32),
+        comment = Color(0xFF8A94A6),
+        number = Color(0xFFB26A00),
+        annotation = Color(0xFF00796B),
+        heading = Color(0xFF1D4ED8),
+        plain = Color(0xFF1F2937),
+        searchHit = Color(0xFFFFF1A8),
+        searchHitCurrent = Color(0xFFFFB300),
+    )
+
+    val dark = SyntaxPalette(
+        keyword = Color(0xFFF472B6),
+        type = Color(0xFFC084FC),
+        string = Color(0xFF86EFAC),
+        comment = Color(0xFF7C8798),
+        number = Color(0xFFFDBA74),
+        annotation = Color(0xFF5EEAD4),
+        heading = Color(0xFF93C5FD),
+        plain = Color(0xFFE5E7EB),
+        searchHit = Color(0xFF6B5310),
+        searchHitCurrent = Color(0xFFA16207),
+    )
+
+    // Kept for source compatibility with callers that describe the default palette.
+    val keyword: Color get() = light.keyword
+    val type: Color get() = light.type
+    val string: Color get() = light.string
+    val comment: Color get() = light.comment
+    val number: Color get() = light.number
+    val annotation: Color get() = light.annotation
+    val heading: Color get() = light.heading
+    val plain: Color get() = light.plain
+}
 
 // Highlighting is a single linear scan; past this size the scan would start to
 // show up while typing, so the editor degrades to plain monospace instead.
@@ -160,24 +192,36 @@ private fun allowsAnnotation(lang: SyntaxLang) =
     lang == SyntaxLang.KOTLIN || lang == SyntaxLang.JAVA || lang == SyntaxLang.SWIFT || lang == SyntaxLang.CSHARP
 
 /** Paint the search hits over an already-highlighted string. */
-private fun withMatches(base: AnnotatedString, matches: List<IntRange>, current: Int): AnnotatedString {
+private fun withMatches(base: AnnotatedString, matches: List<IntRange>, current: Int,
+                        palette: SyntaxPalette): AnnotatedString {
     if (matches.isEmpty()) return base
     val builder = AnnotatedString.Builder(base.text)
     base.spanStyles.forEach { builder.addStyle(it.item, it.start, it.end) }
     matches.forEachIndexed { index, range ->
         val end = (range.last + 1).coerceAtMost(base.length)
         if (range.first >= end) return@forEachIndexed
-        builder.addStyle(SpanStyle(background = if (index == current) Color(0xFFFFB300) else Color(0xFFFFF1A8)),
+        builder.addStyle(SpanStyle(background = if (index == current) palette.searchHitCurrent else palette.searchHit),
             range.first, end)
     }
     return builder.toAnnotatedString()
 }
 
 /** Colour one file. Pure and allocation-light: one pass, one AnnotatedString. */
-fun highlight(code: String, lang: SyntaxLang, matches: List<IntRange> = emptyList(), current: Int = -1): AnnotatedString {
-    if (lang == SyntaxLang.PLAIN || code.length > HIGHLIGHT_LIMIT) return withMatches(AnnotatedString(code), matches, current)
-    if (lang == SyntaxLang.MARKDOWN) return withMatches(highlightMarkdown(code), matches, current)
+fun highlight(code: String, lang: SyntaxLang, matches: List<IntRange> = emptyList(),
+              current: Int = -1, palette: SyntaxPalette = SyntaxColors.light): AnnotatedString {
+    if (lang == SyntaxLang.PLAIN || code.length > HIGHLIGHT_LIMIT) {
+        return withMatches(AnnotatedString(code), matches, current, palette)
+    }
+    if (lang == SyntaxLang.MARKDOWN) {
+        return withMatches(highlightMarkdown(code, palette), matches, current, palette)
+    }
     val builder = AnnotatedString.Builder(code)
+    val keywordStyle = SpanStyle(palette.keyword)
+    val typeStyle = SpanStyle(palette.type)
+    val stringStyle = SpanStyle(palette.string)
+    val commentStyle = SpanStyle(palette.comment)
+    val numberStyle = SpanStyle(palette.number)
+    val annotationStyle = SpanStyle(palette.annotation)
     val keywords = SHARED + KEYWORDS[lang].orEmpty()
     val lineComment = lineCommentOf(lang)
     val block = blockCommentOf(lang)
@@ -188,28 +232,28 @@ fun highlight(code: String, lang: SyntaxLang, matches: List<IntRange> = emptyLis
         if (block != null && code.startsWith(block.first, i)) {
             val close = code.indexOf(block.second, i + block.first.length)
             val end = if (close < 0) length else close + block.second.length
-            builder.addStyle(COMMENT_STYLE, i, end)
+            builder.addStyle(commentStyle, i, end)
             i = end
             continue
         }
         if (lineComment != null && code.startsWith(lineComment, i)) {
             val close = code.indexOf('\n', i)
             val end = if (close < 0) length else close
-            builder.addStyle(COMMENT_STYLE, i, end)
+            builder.addStyle(commentStyle, i, end)
             i = end
             continue
         }
         if (lang == SyntaxLang.XML && c == '<') {
             val close = code.indexOf('>', i)
             val end = if (close < 0) length else close + 1
-            builder.addStyle(TYPE_STYLE, i, end)
+            builder.addStyle(typeStyle, i, end)
             i = end
             continue
         }
         if (c == '@' && allowsAnnotation(lang)) {
             var j = i + 1
             while (j < length && (code[j].isLetterOrDigit() || code[j] == '_')) j++
-            builder.addStyle(ANNOTATION_STYLE, i, j)
+            builder.addStyle(annotationStyle, i, j)
             i = j
             continue
         }
@@ -218,7 +262,7 @@ fun highlight(code: String, lang: SyntaxLang, matches: List<IntRange> = emptyLis
             if ((c == '"' || c == TICK) && code.startsWith(triple, i)) {
                 val close = code.indexOf(triple, i + 3)
                 val end = if (close < 0) length else close + 3
-                builder.addStyle(STRING_STYLE, i, end)
+                builder.addStyle(stringStyle, i, end)
                 i = end
                 continue
             }
@@ -231,11 +275,11 @@ fun highlight(code: String, lang: SyntaxLang, matches: List<IntRange> = emptyLis
                 j++
             }
             val end = minOf(j, length)
-            var style = STRING_STYLE
+            var style = stringStyle
             if (lang == SyntaxLang.JSON) {
                 var k = end
                 while (k < length && code[k] == ' ') k++
-                if (k < length && code[k] == ':') style = TYPE_STYLE
+                if (k < length && code[k] == ':') style = typeStyle
             }
             builder.addStyle(style, i, end)
             i = end
@@ -244,7 +288,7 @@ fun highlight(code: String, lang: SyntaxLang, matches: List<IntRange> = emptyLis
         if (c.isDigit()) {
             var j = i
             while (j < length && (code[j].isLetterOrDigit() || code[j] == '.' || code[j] == '_')) j++
-            builder.addStyle(NUMBER_STYLE, i, j)
+            builder.addStyle(numberStyle, i, j)
             i = j
             continue
         }
@@ -253,19 +297,23 @@ fun highlight(code: String, lang: SyntaxLang, matches: List<IntRange> = emptyLis
             while (j < length && (code[j].isLetterOrDigit() || code[j] == '_' || code[j] == '$')) j++
             val word = code.substring(i, j)
             when {
-                word in keywords -> builder.addStyle(KEYWORD_STYLE, i, j)
-                word in BUILTIN_TYPES || (word.isNotEmpty() && word[0].isUpperCase()) -> builder.addStyle(TYPE_STYLE, i, j)
+                word in keywords -> builder.addStyle(keywordStyle, i, j)
+                word in BUILTIN_TYPES || (word.isNotEmpty() && word[0].isUpperCase()) -> builder.addStyle(typeStyle, i, j)
             }
             i = j
             continue
         }
         i++
     }
-    return withMatches(builder.toAnnotatedString(), matches, current)
+    return withMatches(builder.toAnnotatedString(), matches, current, palette)
 }
 
-private fun highlightMarkdown(code: String): AnnotatedString {
+private fun highlightMarkdown(code: String, palette: SyntaxPalette): AnnotatedString {
     val builder = AnnotatedString.Builder(code)
+    val typeStyle = SpanStyle(palette.type)
+    val stringStyle = SpanStyle(palette.string)
+    val commentStyle = SpanStyle(palette.comment)
+    val headingStyle = SpanStyle(palette.heading)
     val fence = TICK.toString() + TICK + TICK
     var inside = false
     var i = 0
@@ -275,9 +323,9 @@ private fun highlightMarkdown(code: String): AnnotatedString {
         val line = code.substring(i, lineEnd)
         val trimmed = line.trimStart()
         when {
-            trimmed.startsWith(fence) -> { builder.addStyle(COMMENT_STYLE, i, lineEnd); inside = !inside }
-            inside -> builder.addStyle(STRING_STYLE, i, lineEnd)
-            trimmed.startsWith("#") -> builder.addStyle(HEADING_STYLE, i, lineEnd)
+            trimmed.startsWith(fence) -> { builder.addStyle(commentStyle, i, lineEnd); inside = !inside }
+            inside -> builder.addStyle(stringStyle, i, lineEnd)
+            trimmed.startsWith("#") -> builder.addStyle(headingStyle, i, lineEnd)
             else -> {
                 var k = i
                 while (k < lineEnd) {
@@ -285,7 +333,7 @@ private fun highlightMarkdown(code: String): AnnotatedString {
                     if (open < 0 || open >= lineEnd) break
                     val shut = code.indexOf(TICK, open + 1)
                     if (shut < 0 || shut > lineEnd) break
-                    builder.addStyle(STRING_STYLE, open, shut + 1)
+                    builder.addStyle(stringStyle, open, shut + 1)
                     k = shut + 1
                 }
                 var b = i
@@ -294,7 +342,7 @@ private fun highlightMarkdown(code: String): AnnotatedString {
                     if (open < 0 || open >= lineEnd) break
                     val shut = code.indexOf("**", open + 2)
                     if (shut < 0 || shut > lineEnd) break
-                    builder.addStyle(TYPE_STYLE, open, shut + 2)
+                    builder.addStyle(typeStyle, open, shut + 2)
                     b = shut + 2
                 }
             }

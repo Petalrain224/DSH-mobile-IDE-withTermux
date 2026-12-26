@@ -16,7 +16,7 @@ import java.net.SocketAddress
 import java.net.URI
 import java.util.concurrent.TimeUnit
 
-const val BRIDGE_VERSION = "0.7.0"
+const val BRIDGE_VERSION = "0.7.1"
 
 /**
  * Never route through a proxy. The bridge only listens on this device's own
@@ -301,7 +301,13 @@ data class FileEntry(val name: String, val path: String, val directory: Boolean,
 }
 data class EngineSettings(val model: String = "deepseek-flash", val provider: String = "deepseek-official", val apiKey: String = "", val baseUrl: String = "",
     val protocol: String = "openai-chat", val autoVersion: Boolean = true,
-    val contextWindow: Int = 131072, val maxTokens: Int = 8192, val reasoningEffort: String = "", val vision: Boolean = false) {
+    val contextWindow: Int = 131072, val maxTokens: Int = 8192, val reasoningEffort: String = "", val vision: Boolean = false,
+    val contextWindowMode: String = "auto") {
+    val effectiveContextWindow: Int
+        get() = if (contextWindowMode == "manual") contextWindow.coerceIn(4096, 4194304)
+        else if (isDeepSeekOfficialEndpoint(this)) 1_000_000 else 131072
+    val contextWindowNeedsManual: Boolean
+        get() = contextWindowMode != "manual" && !isDeepSeekOfficialEndpoint(this)
     // Kotlin default arguments do not generate Java overloads, so the Java
     // instrumentation test could no longer construct this after contextWindow
     // and maxTokens were added. Keep an explicit six-argument constructor.
@@ -311,7 +317,11 @@ data class EngineSettings(val model: String = "deepseek-flash", val provider: St
     val route: String get() = if (protocol == "deepseek-messages") "deepseek-official" else "pocket-openai"
     fun json(): JSONObject = JSONObject().put("model", model).put("provider", route).put("apiKey", apiKey).put("baseUrl", baseUrl)
         .put("protocol", protocol).put("autoVersion", autoVersion)
+        // Persist the user's manual value alongside the mode; automatic mode
+        // computes its effective window at request time, so switching
+        // auto -> manual -> auto never destroys the manual setting.
         .put("contextWindow", contextWindow).put("maxTokens", maxTokens)
+        .put("contextWindowMode", contextWindowMode)
         .put("reasoningEffort", reasoningEffort)
         .put("vision", vision)
     companion object {
@@ -319,9 +329,10 @@ data class EngineSettings(val model: String = "deepseek-flash", val provider: St
             val provider = json.string("provider", "deepseek-official")
             val url = json.string("baseUrl")
             val inferred = if (provider != "deepseek-official" || url.trimEnd('/').endsWith("/chat/completions") || url.trimEnd('/').endsWith("/responses")) "openai-chat" else "deepseek-messages"
+            val mode = json.string("contextWindowMode", "auto").takeIf { it == "manual" || it == "auto" } ?: "auto"
             return EngineSettings(json.string("model", "deepseek-v4-flash"), provider, json.string("apiKey"), url,
                 json.string("protocol", inferred), json.optBoolean("autoVersion", true),
-                json.optInt("contextWindow", 131072), json.optInt("maxTokens", 8192), json.string("reasoningEffort"), json.optBoolean("vision", false))
+                json.optInt("contextWindow", 131072), json.optInt("maxTokens", 8192), json.string("reasoningEffort"), json.optBoolean("vision", false), mode)
         }
     }
 }

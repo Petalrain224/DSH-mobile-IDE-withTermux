@@ -18,6 +18,14 @@ for await (const line of createInterface({ input: process.stdin })) {
     notify('session.status', { status: 'running' });
     send({ id: request.id, result: { messageId } });
     if (contentBlocks[0].text === 'wait') continue;
+    if (contentBlocks[0].text === 'wait-partial') {
+      // Emit visible assistant text but deliberately never end the turn. The
+      // bridge has to mark it interrupted when Stop terminates the runtime.
+      setTimeout(() => {
+        notify('session.event', { event: { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'stopped partial' }] } } } });
+      }, 30);
+      continue;
+    }
     if (contentBlocks[0].text === 'partial') {
       setTimeout(() => {
         notify('session.event', { event: { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'partial answer' }] } } } });

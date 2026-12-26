@@ -34,9 +34,10 @@ export function connectionSettings(input) {
  */
 export function contextWindowFor(input) {
   const mode = input.contextWindowMode === 'manual' ? 'manual' : 'auto';
-  const requested = Number(input.contextWindow);
-  const clamp = (value, fallback) => Number.isFinite(value) && value >= 4096
-    ? Math.min(Math.round(value), 4194304) : fallback;
+  const raw = input.contextWindow;
+  const requested = raw === undefined || raw === null || raw === '' ? NaN : Number(raw);
+  const clamp = (value, fallback) => Number.isFinite(value)
+    ? Math.min(Math.max(Math.round(value), 4096), 4194304) : fallback;
   if (mode === 'manual') return { contextWindowMode: mode, contextWindow: clamp(requested, 131072) };
   let host = '';
   try { host = new URL(String(input.baseUrl || '')).hostname.toLowerCase(); } catch { /* Empty built-in preset. */ }

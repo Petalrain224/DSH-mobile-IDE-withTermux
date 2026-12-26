@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { connectionSettings, connectionSignature, listModels, modelRoots, writeProviderPatch } from '../bridge/providers.mjs';
+import { connectionSettings, connectionSignature, contextWindowFor, listModels, modelLimits, modelRoots, writeProviderPatch } from '../bridge/providers.mjs';
 import http from 'node:http';
 
 test('phone tools require a bounded token while image attachments work without phone control', () => {
@@ -118,4 +118,18 @@ test('reasoning defaults remain unset and explicit levels configure both adapter
   }
   assert.throws(() => connectionSettings({ protocol: 'deepseek-messages', reasoningEffort: 'medium' }));
   assert.throws(() => connectionSettings({ protocol: 'openai-chat', reasoningEffort: 'garbage' }));
+});
+
+
+test('context windows auto-detect official DeepSeek and clamp manual values', () => {
+  assert.deepEqual(contextWindowFor({ protocol: 'deepseek-messages', baseUrl: 'https://api.deepseek.com/anthropic' }),
+    { contextWindowMode: 'auto', contextWindow: 1000000 });
+  assert.deepEqual(contextWindowFor({ protocol: 'openai-chat', baseUrl: 'https://gateway.example/v1' }),
+    { contextWindowMode: 'auto', contextWindow: 131072 });
+  assert.equal(contextWindowFor({ contextWindowMode: 'manual', contextWindow: 1000 }).contextWindow, 4096);
+  assert.equal(contextWindowFor({ contextWindowMode: 'manual', contextWindow: 9000000 }).contextWindow, 4194304);
+  assert.equal(contextWindowFor({ contextWindowMode: 'manual', contextWindow: 200000 }).contextWindow, 200000);
+  const limits = modelLimits({ protocol: 'openai-chat', baseUrl: 'https://gateway.example/v1',
+    contextWindowMode: 'manual', contextWindow: 200000, maxTokens: 9999999 });
+  assert.deepEqual(limits, { contextWindowMode: 'manual', contextWindow: 200000, maxTokens: 131072 });
 });

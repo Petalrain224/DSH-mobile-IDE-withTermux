@@ -155,6 +155,24 @@ class TimelineTest {
     }
 
     @Test
+    fun answerStatusAndVersionSnapshotsAreParsedForContinueAndHistory() {
+        val versions = JSONArray()
+            .put(JSONObject().put("text", "partial").put("status", "max-tokens")
+                .put("finishReason", "max-tokens").put("reason", "max-tokens"))
+            .put(JSONObject().put("text", "partial continued").put("status", "complete")
+                .put("finishReason", "completed").put("reason", "completed"))
+        val answer = message("assistant", "partial continued", "assistant-versioned")
+            .put("status", "complete").put("finishReason", "completed").put("versions", versions)
+        val timeline = buildTimeline(chat(true, answer))
+        val bubble = timeline.single() as Timeline.Bubble
+        assertEquals("complete", bubble.status)
+        assertEquals(2, bubble.versionDetails.size)
+        assertEquals("max-tokens", bubble.versionDetails[0].status)
+        assertEquals("partial", bubble.versionDetails[0].text)
+        assertEquals("completed", bubble.versionDetails[1].finishReason)
+    }
+
+    @Test
     fun privilegeDetectionDoesNotMatchSubstrings() {
         assertTrue(isPrivilegedCommand("sudo -n ls"))
         assertTrue(isPrivilegedCommand("echo x; su -c 'id'"))

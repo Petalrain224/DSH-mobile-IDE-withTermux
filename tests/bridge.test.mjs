@@ -570,14 +570,100 @@ test('an interrupted answer can be continued without losing its partial version'
   const answer = partial.messages.at(-1);
   assert.equal(answer.role, 'assistant');
   assert.equal(answer.status, 'max-tokens');
+  assert.equal(answer.text, 'partial answer');
   assert.ok(answer.versions.length >= 1);
   assert.ok(partial.history.some(item => item.kind === 'assistant-version'));
+  const userCount = partial.messages.filter(message => message.role === 'user').length;
   const next = await request(`chats/${chat.id}/continue`, { method: 'POST', body: {
     model: 'test', allowExecution: true } });
   assert.equal(next.status, 200);
   const complete = await waitChat(request, chat.id, value => value.status === 'ready');
-  assert.match(complete.messages.at(-1).text, /continued answer/);
-  assert.equal(complete.messages.at(-1).status, 'complete');
+  const finalAnswer = complete.messages.at(-1);
+  assert.equal(finalAnswer.text, 'partial answer continued answer');
+  assert.equal(finalAnswer.status, 'complete');
+  assert.ok(finalAnswer.versions.length >= 2, 'the partial and continued answers remain separate versions');
+  assert.equal(complete.messages.filter(message => message.role === 'user').length, userCount,
+    'continuing does not insert a visible synthetic user message');
+  assert.equal(complete.history.filter(item => item.kind === 'assistant-version' &&
+    item.messageId === answer.id).length, 1, 'the interrupted snapshot is archived exactly once');
+});
+
+test('stop marks a visible partial answer as interrupted and recoverable', async t => {
+  const { request, projects } = await setup(t);
+  const workspace = (await request('workspaces', { method: 'POST', body: { path: projects[0] } })).body;
+  const chat = (await request('chats', { method: 'POST', body: { workspaceId: workspace.id } })).body;
+  await request(`chats/${chat.id}/prompt`, { method: 'POST', body: {
+    prompt: 'wait-partial', model: 'test', allowExecution: true } });
+  const running = await waitChat(request, chat.id, value =>
+    value.messages.some(message => message.role === 'assistant' && message.text === 'stopped partial'));
+  assert.equal(running.status, 'running');
+  const stopped = await request(`chats/${chat.id}/stop`, { method: 'POST', body: {} });
+  assert.equal(stopped.status, 200);
+  assert.equal(stopped.body.status, 'stopped');
+  const answer = stopped.body.messages.at(-1);
+  assert.equal(answer.status, 'interrupted');
+  assert.equal(answer.finishReason, 'stopped');
+  assert.ok(answer.versions.some(version => version.text === 'stopped partial'));
+  assert.ok(stopped.body.history.some(item => item.kind === 'assistant-version' &&
+    item.messageId === answer.id && item.previous?.text === 'stopped partial'));
+});
+
+test('restoreHistory brings back a rewound branch and archives the current branch', async t => {
+  const { request, projects, bridge } = await setup(t);
+  const workspace = (await request('workspaces', { method: 'POST', body: { path: projects[0] } })).body;
+  const chat = (await request('chats', { method: 'POST', body: { workspaceId: workspace.id } })).body;
+  const payload = { model: 'test', allowExecution: true };
+  await request(`chats/${chat.id}/prompt`, { method: 'POST', body: { ...payload, prompt: 'first' } });
+  await waitChat(request, chat.id, value => value.status === 'ready');
+  await request(`chats/${chat.id}/prompt`, { method: 'POST', body: { ...payload, prompt: 'second' } });
+  const original = await waitChat(request, chat.id, value => value.status === 'ready' &&
+    value.messages.some(message => message.text.endsWith('second')));
+  const secondUser = original.messages.find(message => message.role === 'user' && message.text === 'second');
+  const rewound = await request(`chats/${chat.id}/rewind`, { method: 'POST',
+    body: { messageSeq: secondUser.seq } });
+  const rewindEntry = rewound.body.history.find(item => item.kind === 'rewind');
+  assert.ok(rewindEntry?.id);
+  await request(`chats/${chat.id}/prompt`, { method: 'POST', body: { ...payload, prompt: 'edited' } });
+  const edited = await waitChat(request, chat.id, value => value.status === 'ready' &&
+    value.messages.some(message => message.text.endsWith('edited')));
+  const editedSession = edited.engineSessionId;
+  const restored = await request(`chats/${chat.id}/restore`, { method: 'POST',
+    body: { historyId: rewindEntry.id } });
+  assert.equal(restored.status, 200);
+  assert.deepEqual(restored.body.messages.map(message => message.text),
+    original.messages.map(message => message.text));
+  assert.notEqual(restored.body.engineSessionId, editedSession);
+  assert.ok(restored.body.history.some(item => item.kind === 'restore' &&
+    item.messages.some(message => message.text === 'edited')));
+  assert.match(bridge.chats.get(chat.id).replayContext, /用户：second/);
+});
+
+test('editing a message keeps the old attachment branch and accepts replacements', async t => {
+  const { request, projects } = await setup(t);
+  const workspace = (await request('workspaces', { method: 'POST', body: { path: projects[0] } })).body;
+  const chat = (await request('chats', { method: 'POST', body: { workspaceId: workspace.id } })).body;
+  const oldFile = path.join(projects[0], 'old.txt');
+  const newFile = path.join(projects[0], 'new.txt');
+  fs.writeFileSync(oldFile, 'old');
+  fs.writeFileSync(newFile, 'new');
+  const oldAttachment = { name: 'old.txt', mimeType: 'text/plain', path: oldFile };
+  const newAttachment = { name: 'new.txt', mimeType: 'text/plain', path: newFile };
+  await request(`chats/${chat.id}/prompt`, { method: 'POST', body: {
+    prompt: 'with file', model: 'test', allowExecution: true, attachments: [oldAttachment] } });
+  const first = await waitChat(request, chat.id, value => value.status === 'ready');
+  const user = first.messages.find(message => message.role === 'user');
+  const rewound = await request(`chats/${chat.id}/rewind`, { method: 'POST',
+    body: { messageSeq: user.seq } });
+  const archivedUser = rewound.body.history.find(item => item.kind === 'rewind')
+    .messages.find(message => message.role === 'user');
+  assert.equal(archivedUser.attachments[0].path, oldFile);
+  await request(`chats/${chat.id}/prompt`, { method: 'POST', body: {
+    prompt: 'edited with file', model: 'test', allowExecution: true, attachments: [newAttachment] } });
+  const edited = await waitChat(request, chat.id, value => value.status === 'ready' &&
+    value.messages.some(message => message.text === 'edited with file'));
+  assert.equal(edited.messages[0].attachments[0].path, newFile);
+  assert.equal(edited.history.find(item => item.kind === 'rewind')
+    .messages.find(message => message.role === 'user').attachments[0].path, oldFile);
 });
 
 test('rewind rejects a running chat and does not alter its transcript', async t => {
